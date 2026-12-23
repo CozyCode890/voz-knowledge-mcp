@@ -11,6 +11,7 @@ class ParsedPost:
     quotes: List[str] = field(default_factory=list)
     links: List[str] = field(default_factory=list)
     images: List[str] = field(default_factory=list)
+    embeds: List[str] = field(default_factory=list)  # Quoted articles, link previews, code: not replies.
 
 
 @dataclass

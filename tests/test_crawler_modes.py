@@ -1,6 +1,6 @@
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from pathlib import Path
 
 from voz_knowledge_mcp.crawler import VozCrawler
@@ -120,6 +120,20 @@ class VozCrawlerModesTest(unittest.TestCase):
                         "http://127.0.0.1:9231",
                     ],
                 )
+
+    def test_browser_read_does_not_wait_for_network_idle(self):
+        # VOZ pages keep loading ads and never go idle, so that wait always timed out.
+        html = (Path(__file__).parent / "fixtures" / "voz_thread_page.html").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            crawler = VozCrawler(ArchiveStore(Path(tmp) / "archive.sqlite"), Path(tmp) / "archive", delay_seconds=0)
+            playwright = MagicMock()
+            page = playwright.chromium.connect_over_cdp.return_value.contexts[0].new_page.return_value
+            page.content.return_value = html
+            playwright.chromium.connect_over_cdp.return_value.contexts.__bool__.return_value = True
+
+            crawler._crawl_browser_url(playwright, "http://127.0.0.1:1", "https://voz.vn/t/sample.123/", None)
+
+            self.assertEqual([call.kwargs["wait_until"] for call in page.goto.call_args_list], ["domcontentloaded"] * 3)
 
 
 if __name__ == "__main__":

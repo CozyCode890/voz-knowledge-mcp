@@ -1,5 +1,6 @@
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from .crawler import VozCrawler
@@ -14,6 +15,8 @@ def build_crawler(args: argparse.Namespace) -> VozCrawler:
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")  # Windows consoles default to a legacy code page.
     parser = argparse.ArgumentParser(description="VOZ knowledge collector")
     parser.add_argument("--archive-dir", default="archive")
     parser.add_argument("--reports-dir", default="reports/voz")

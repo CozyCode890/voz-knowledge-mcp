@@ -16,7 +16,7 @@ class VozParser:
         title = self._extract_title(soup)
         page_count = self._extract_page_count(soup)
         posts = [self._parse_post(article, url) for article in soup.select("article.message")]
-        posts = [post for post in posts if post.body_text or post.links or post.images]
+        posts = [post for post in posts if post.body_text or post.links or post.images or post.embeds]
         return ThreadPage(url=url, title=title, page_count=page_count, posts=posts)
 
     def _extract_title(self, soup: BeautifulSoup) -> str:
@@ -29,7 +29,7 @@ class VozParser:
 
     def _extract_page_count(self, soup: BeautifulSoup) -> int:
         numbers: List[int] = [1]
-        for node in soup.select(".pageNav-page, .pageNavSimple-el, a[href*='page-']"):
+        for node in soup.select(".pageNav a, .pageNavSimple a"):
             text = node.get_text(" ", strip=True)
             href = node.get("href") or ""
             if text.isdigit():
@@ -43,11 +43,15 @@ class VozParser:
         body = article.select_one(".bbWrapper") or article.select_one(".message-body") or article
         body_clone = BeautifulSoup(str(body), "html.parser")
 
-        quotes = []
+        quotes, embeds = [], []
         for quote in body_clone.select(".bbCodeBlock, blockquote"):
+            if quote.decomposed:  # Already handled as part of an enclosing block.
+                continue
             quote_text = self._clean_text(quote.get_text(" ", strip=True))
             if quote_text:
                 quotes.append(quote_text)
+                if not (quote.get("data-quote") or quote.get("data-source")):
+                    embeds.append(self._clean_text(f"{quote_text} {quote.get('data-url') or ''}"))
             quote.decompose()
 
         body_text = self._clean_text(body_clone.get_text(" ", strip=True))
@@ -63,6 +67,7 @@ class VozParser:
             quotes=quotes,
             links=self._dedupe(links),
             images=self._dedupe(images),
+            embeds=embeds,
         )
 
     def _extract_post_id(self, article) -> str:

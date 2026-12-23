@@ -174,7 +174,7 @@ class VozCrawler:
             context = browser.contexts[0] if browser.contexts else browser.new_context()
             page = context.new_page()
             try:
-                page.goto(url, wait_until="networkidle", timeout=self.timeout_seconds * 1000)
+                page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_seconds * 1000)
                 first_html = page.content()
                 first_page = self.parser.parse_thread_page(first_html, url)
                 page_total = min(first_page.page_count, max_pages or first_page.page_count)
@@ -183,7 +183,7 @@ class VozCrawler:
                 for page_number in range(2, page_total + 1):
                     time.sleep(self.delay_seconds)
                     page_url = self._page_url(url, page_number)
-                    page.goto(page_url, wait_until="networkidle", timeout=self.timeout_seconds * 1000)
+                    page.goto(page_url, wait_until="domcontentloaded", timeout=self.timeout_seconds * 1000)
                     html = page.content()
                     self._write_raw(url, page_number, html)
                     pages.append(self.parser.parse_thread_page(html, page_url))

@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -59,6 +60,18 @@ class ArchiveStoreTest(unittest.TestCase):
             store.save_thread_page(page, source_mode="public")
 
             self.assertEqual(len(store.search_archive("youtube")), 50)
+
+    def test_connections_are_closed_after_use(self):
+        # An open handle locks the archive file on Windows.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ArchiveStore(Path(tmp) / "archive.sqlite")
+            with store._connect() as conn:
+                conn.execute("SELECT 1")
+            try:
+                with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):
+                    conn.execute("SELECT 1")
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":
