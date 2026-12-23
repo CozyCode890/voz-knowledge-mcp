@@ -70,9 +70,9 @@ class ThreadReportsTest(CrawlerTestCase):
             sample_post("3", "facebook reels rpm view US nhiệm vụ", images=["https://voz.vn/attachments/a.webp.123/"]),
             sample_post("4", "affiliate shopee gắn giỏ link comment ít click"),
         )
-        self.crawl_with(lambda _mode: page)
-        packet = self.crawler.build_thread_packet(SAMPLE_URL, mode="public")
-        digest = self.crawler.topic_digest(SAMPLE_URL, "affiliate", mode="public")
+        self.crawl_returns(page)
+        packet = self.crawler.build_thread_packet(SAMPLE_URL)
+        digest = self.crawler.topic_digest(SAMPLE_URL, "affiliate")
 
         self.assertEqual((packet["total_posts"], packet["clean_posts"]), (4, 3))
         self.assertTrue(Path(packet["packet_path"]).exists())
@@ -81,8 +81,8 @@ class ThreadReportsTest(CrawlerTestCase):
         self.assertEqual(digest["matching_posts"], 1)
 
     def test_summarize_thread_writes_human_report_under_reports(self):
-        self.crawl_with(lambda _mode: sample_page(sample_post("1", "kinh nghiệm làm youtube shorts")))
-        result = self.crawler.summarize_thread(SAMPLE_URL, mode="public")
+        self.crawl_returns(sample_page(sample_post("1", "kinh nghiệm làm youtube shorts")))
+        result = self.crawler.summarize_thread(SAMPLE_URL)
 
         report = Path(result["report_path"])
         self.assertTrue(report.exists())

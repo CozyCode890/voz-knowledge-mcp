@@ -6,9 +6,9 @@ from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 
-from voz_knowledge_mcp.crawler import VozCrawler, VozCrawlerError
-from voz_knowledge_mcp.live import LiveVoz, PageSource, VerificationNeeded
-from voz_knowledge_mcp.models import ParsedPost, SourceMode, ThreadPage
+from voz_knowledge_mcp.crawler import NEEDS_BROWSER, VozCrawler, VozCrawlerError
+from voz_knowledge_mcp.live import LiveVoz
+from voz_knowledge_mcp.models import ParsedPost, ThreadPage
 from voz_knowledge_mcp.parser import VozParser
 from voz_knowledge_mcp.storage import ArchiveStore
 
@@ -30,8 +30,11 @@ def parse_post(body: str) -> ParsedPost:
     return VozParser().parse_thread_page(html, SAMPLE_URL).posts[0]
 
 
-def search_page(*rows: str) -> str:
-    return f'<html id="XF" data-template="search_results">{"".join(rows)}</html>'
+def voz_page(url: str) -> str:
+    """A two-page thread as VOZ serves it, one post per page."""
+    number = url.partition("page-")[2] or "1"
+    nav = '<nav class="pageNav"><a href="/t/a.1/page-2">2</a></nav>'
+    return f'<html id="XF">{nav}<article class="message" data-content="post-{number}"><div class="bbWrapper">Ý kiến {number}</div></article></html>'
 
 
 class ArchiveTestCase(unittest.TestCase):
@@ -52,30 +55,11 @@ class CrawlerTestCase(ArchiveTestCase):
         self.reports = self.root / "reports" / "voz"
         self.crawler = VozCrawler(self.store, self.root / "archive", reports_dir=self.reports, delay_seconds=0)
 
-    def crawl_with(self, crawl: Callable[[SourceMode], ThreadPage]) -> list[SourceMode]:
-        """Replace crawling with `crawl`, and return the list that records each mode tried."""
-        modes: list[SourceMode] = []
-
-        def fake(_url: str, mode: SourceMode, _max_pages: int | None) -> list[ThreadPage]:
-            modes.append(mode)
-            return [crawl(mode)]
-
-        patcher = patch.object(self.crawler, "_crawl_with_mode", side_effect=fake)
+    def crawl_returns(self, *pages: ThreadPage) -> None:
+        """Replace reading voz.vn with these pages."""
+        patcher = patch.object(self.crawler, "_crawl", return_value=list(pages))
         patcher.start()
         self.addCleanup(patcher.stop)
-        return modes
-
-
-class FakeBrowser:
-    def __init__(self, html: str = "", error: Exception | None = None) -> None:
-        self.html, self.error = html, error
-        self.urls: list[str] = []
-
-    def fetch(self, url: str) -> str:
-        self.urls.append(url)
-        if self.error:
-            raise self.error
-        return self.html
 
 
 class LiveTestCase(CrawlerTestCase):
@@ -83,17 +67,17 @@ class LiveTestCase(CrawlerTestCase):
         super().setUp()
         self.fetched: list[str] = []
 
-    def live(self, pages: Callable[[str], str] | dict[str, str] | None = None, browser: PageSource | None = None) -> LiveVoz:
-        """A LiveVoz that reads `pages` instead of voz.vn. Without a browser, VOZ search counts as blocked."""
+    def live(self, pages: Callable[[str], str] | dict[str, str] | None = None) -> LiveVoz:
+        """A LiveVoz that reads `pages` instead of voz.vn. Any other address is refused in the words the crawler really uses."""
 
         def fetch(_session: object, url: str) -> str:
             self.fetched.append(url)
             value = pages(url) if callable(pages) else (pages or {}).get(url)
             if value is None:
-                raise VozCrawlerError(f"unexpected fetch {url}")
+                raise VozCrawlerError(f"VOZ refused {url} (HTTP 403). {NEEDS_BROWSER}")
             return value
 
         patcher = patch.object(self.crawler, "_fetch", side_effect=fetch)
         patcher.start()
         self.addCleanup(patcher.stop)
-        return LiveVoz(self.crawler, browser or FakeBrowser(error=VerificationNeeded("no browser")))
+        return LiveVoz(self.crawler)

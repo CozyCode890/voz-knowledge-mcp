@@ -1,9 +1,10 @@
 import io
+import json
 import unittest
 from contextlib import redirect_stderr
 from unittest.mock import patch
 
-from tests.support import ArchiveTestCase, sample_page, sample_post
+from tests.support import ArchiveTestCase, sample_page, sample_post, voz_page
 from voz_knowledge_mcp import cli
 from voz_knowledge_mcp.storage import ArchiveStore
 
@@ -22,6 +23,15 @@ class CliTest(ArchiveTestCase):
         ArchiveStore(self.root / "voz_archive.sqlite").save_thread_page(sample_page(sample_post("1", "Điện thoại")), "public")
         self.assertIn("Điện thoại", self.run_cli("search-archive", "thoại"))
 
+    def test_search_prints_the_links_without_reading_anything(self):
+        with patch("requests.Session.get", side_effect=AssertionError("no request expected")):
+            self.assertIn("https://voz.vn/search/search?keywords=pin", self.run_cli("search", "pin"))
+
+    def test_ask_reads_every_link_given(self):
+        with patch("voz_knowledge_mcp.crawler.VozCrawler._fetch", side_effect=lambda _session, url: voz_page(url)):
+            result = json.loads(self.run_cli("ask", "https://voz.vn/t/a.1/", "https://voz.vn/t/b.2/", "--max-threads", "1"))
+        self.assertEqual((result["threads_read"], result["threads_not_read"]), (1, ["https://voz.vn/t/b.2/"]))
+
     def test_rejects_values_outside_the_allowed_ones(self):
         numbers = {
             "read-thread x": ["--max-pages"],
@@ -30,15 +40,11 @@ class CliTest(ArchiveTestCase):
             "build-thread-packet x": ["--max-posts"],
             "topic-digest x y": ["--max-posts"],
             "ask x": ["--max-threads"],
-            "search x": ["--newer-than-days", "--limit"],
+            "search x": ["--newer-than-days"],
             "hot": ["--limit"],
             "read-pages x": ["--start-page"],
         }
         cases = [(command, option, bad, "1 or more") for command, options in numbers.items() for option in options for bad in ("0", "two")]
-        cases += [
-            (f"{command} x", "--mode", "cookie", "invalid choice: 'cookie'")
-            for command in ("read-thread", "summarize-thread", "extract-links", "build-thread-packet", "topic-digest y")
-        ]
         cases.append(("search x", "--sort", "views", "invalid choice: 'views'"))
         for command, option, value, message in cases:
             errors = io.StringIO()

@@ -2,31 +2,27 @@ import json
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from tests.support import FakeBrowser, LiveTestCase, parse_post, search_page
+import requests
+
+from tests.support import LiveTestCase, parse_post
+from voz_knowledge_mcp.crawler import VozCrawlerError
 from voz_knowledge_mcp.live import (
     RESULT_CHARS,
     VIETNAM_TIME,
-    VerificationNeeded,
     heat,
     parse_count,
     parse_listing,
-    parse_search_results,
-    thread_url,
 )
 from voz_knowledge_mcp.models import ListingRow
+from voz_knowledge_mcp.parser import linked_place, thread_id, thread_url
 
 HOME = """<html id="XF">
 <h3 class="node-title"><a href="/f/may-tinh-xach-tay.47/">Máy tính xách tay</a></h3>
 <h3 class="node-title"><a href="/f/dien-thoai-di-dong.76/">Điện thoại di động</a></h3>
 <h3 class="node-title"><a href="/f/may-tinh-xach-tay.72/">Máy tính xách tay</a></h3></html>"""
-
-
-def hit(path, box="/f/may-tinh-xach-tay.47/", extra="Chủ đề"):
-    return f"""<div class="contentRow"><h3 class="contentRow-title"><a href="{path}"><span class="label">thắc mắc</span> Pin <em>laptop</em></a></h3>
-    <div class="contentRow-snippet">pin trâu</div><div class="contentRow-minor"><a class="username">an</a> {extra}
-    <time datetime="2026-12-18T18:40:33+0700"></time> <a href="{box}">Box</a></div></div>"""
 
 
 def listing(*rows):
@@ -40,14 +36,16 @@ def listing(*rows):
     )
 
 
-def thread_page(number, total, text="Bài viết đủ dài để không bị coi là nhiễu, có nội dung thật", per_page=20):
-    links = "".join(f'<a href="/t/a.1/page-{n}">{n}</a>' for n in (2, total) if n <= total)
+def thread_page(number, total, text="Bài viết đủ dài để không bị coi là nhiễu, có nội dung thật", per_page=20, thread="a.1"):
+    current = f'<li class="pageNav-page--current"><a>{number}</a></li>'
+    links = current + "".join(f'<a href="/t/a.1/page-{n}">{n}</a>' for n in (2, total) if n <= total)
     posts = "".join(
         f"""<article class="message" data-content="post-{n}"><h4 class="message-name"><a class="username">u{n}</a></h4>
         <time datetime="2026-12-01T00:00:00+0700"></time><div class="bbWrapper">{text} {n}</div></article>"""
         for n in range((number - 1) * per_page + 1, number * per_page + 1)
     )
-    return f'<html id="XF"><h1 class="p-title-value">Chủ đề</h1><nav class="pageNav">{links}</nav>{posts}</html>'
+    head = f'<link rel="canonical" href="https://voz.vn/t/{thread}/page-{number}">'
+    return f'<html id="XF">{head}<h1 class="p-title-value">Chủ đề</h1><nav class="pageNav">{links}</nav>{posts}</html>'
 
 
 class ParsingTest(unittest.TestCase):
@@ -62,22 +60,23 @@ class ParsingTest(unittest.TestCase):
         cases = {"31": 31, "1.709": 1709, "2K": 2000, "1,2K": 1200, "2M": 2_000_000, "": 0, "–": 0}
         self.assertEqual({key: parse_count(key) for key in cases}, cases)
 
-    def test_search_hits_are_grouped_by_thread(self):
-        threads = parse_search_results(
-            search_page(hit("/t/a.1/post-77", extra="Bài viết #1.709"), hit("/t/b.2/", extra="Chủ đề Trả lời: 12"), hit("/t/a.1/"), hit("/u/x.1/"))
-        )
-        self.assertEqual([t["url"] for t in threads], ["https://voz.vn/t/a.1/", "https://voz.vn/t/b.2/"])
-        self.assertEqual([m["post_number"] for m in threads[0]["matches"]], [1709, 1])
-        self.assertEqual((threads[0]["title"], threads[0]["box_id"], threads[1]["replies"]), ("Pin laptop", "47", 12))
+    def test_thread_id_ignores_the_words(self):
+        self.assertEqual({thread_id(f"https://voz.vn/t/{slug}/post-3") for slug in ("cu.12", "moi-2.12", "12")}, {"12"})
+
+    def test_linked_place(self):
+        cases = {
+            "https://voz.vn/t/a.1/": (0, ""),
+            "https://voz.vn/t/a.1/page-7": (7, ""),
+            "https://voz.vn/t/a.1/post-99": (0, "99"),
+            "https://voz.vn/t/a.1/page-7#post-99": (7, "99"),
+            "https://voz.vn/t/page-2.1/": (0, ""),  # A slug is not a place.
+        }
+        self.assertEqual({url: linked_place(url) for url in cases}, cases)
 
     def test_listing(self):
         row = parse_listing(listing(("a.1", "Tin", "31", "2K", "2026-12-23T18:44:22+0700", "2026-12-24T03:10:40+0700")))[0]
         self.assertEqual((row["title"], row["box"], row["replies"], row["views"]), ("Tin", "Điểm báo", 31, 2000))
         self.assertTrue(row["started_at"] and row["last_post_at"])
-
-    def test_username_with_a_number_is_not_the_post_number(self):
-        row = hit("/t/a.1/post-9", extra="Bài viết #185").replace(">an<", ">Barbarian#1514<")
-        self.assertEqual(parse_search_results(search_page(row))[0]["matches"][0]["post_number"], 185)
 
 
 class PostViewTest(LiveTestCase):
@@ -98,67 +97,164 @@ class PostViewTest(LiveTestCase):
 
 
 class SearchTest(LiveTestCase):
-    def test_search_sends_filters_to_voz(self):
-        browser = FakeBrowser(search_page(hit("/t/a.1/")))
-        result = self.live({"https://voz.vn/": HOME}, browser).search("pin laptop", box="may tinh xach tay", sort="date", newer_than_days=7, title_only=True)
-        sent = parse_qs(urlparse(browser.urls[0]).query)
+    def test_search_link_carries_every_filter(self):
+        result = self.live({"https://voz.vn/": HOME}).search("pin laptop", box="may tinh xach tay", sort="date", newer_than_days=7, title_only=True)
+        address = urlparse(result["search_url"])
+        sent = parse_qs(address.query)
+        self.assertEqual((address.netloc, address.path), ("voz.vn", "/search/search"))
         self.assertEqual((sent["keywords"], sent["order"], sent["c[nodes][0]"], sent["c[title_only]"]), (["pin laptop"], ["date"], ["47"], ["1"]))
         self.assertIn("c[newer_than]", sent)
-        self.assertEqual((result["ok"], len(result["threads"]), result["other_matching_boxes"][0]["box_id"]), (True, 1, "72"))
+        self.assertEqual(result["other_matching_boxes"][0]["box_id"], "72")
+
+    def test_search_explains_both_ways_and_asks_voz_nothing(self):
+        for call in ("search", "ask"):
+            result = getattr(self.live(), call)("pin laptop")
+            self.assertEqual((result["needs_search"], result["web_query"]), (True, "site:voz.vn/t pin laptop"))
+            self.assertNotIn("ok", result)  # Nothing was found or read yet.
+            for text in ("mcp__claude-in-chrome__", "search_url", "web_query", "newest posts may be missing", "ask_voz"):
+                self.assertIn(text, result["next_step"])
+        self.assertEqual(self.fetched, [])
 
     def test_unknown_box_lists_the_valid_ones(self):
         with self.assertRaisesRegex(ValueError, "Điện thoại di động"):
             self.live({"https://voz.vn/": HOME}).search("pin", box="nope")
 
-    def test_blocked_search_hands_over_to_web_search(self):
+    def test_failed_box_lookup_still_searches_every_box(self):
+        result = self.live().search("pin", box="Android")
+        self.assertIn("'Android' could not be looked up", result["note"])
+        self.assertNotIn("Claude in Chrome", result["note"])  # Reading advice here would contradict next_step.
+        self.assertNotIn("nodes", result["search_url"])
+
+    def test_filters_that_a_web_search_drops_are_pointed_out(self):
+        live = self.live({"https://voz.vn/": HOME})
+        self.assertNotIn("note", live.search("pin"))
+        filters: list[dict[str, Any]] = [{"box": "76"}, {"sort": "date"}, {"newer_than_days": 7}, {"title_only": True}]
+        for option in filters:
+            with self.subTest(option):
+                self.assertIn("After a web search, apply them yourself", live.search("pin", **option)["note"])
+
+    def test_empty_query_is_refused(self):
         for call in ("search", "ask"):
-            result = getattr(self.live(browser=FakeBrowser(error=VerificationNeeded("chờ xác minh"))), call)("pin laptop")
-            self.assertEqual((result["ok"], result["needs_web_search"], result["reason"]), (False, True, "chờ xác minh"))
-            self.assertIn("pin laptop", result["web_query"])
-
-    def test_no_results_is_not_a_failure(self):
-        result = self.live(browser=FakeBrowser(search_page())).ask("zzz")
-        self.assertEqual((result["ok"], result["threads"]), (True, []))
-        self.assertIn("note", result)
-
-    def test_blocked_box_lookup_still_offers_web_search(self):
-        self.assertTrue(self.live().search("pin", box="Android")["needs_web_search"])
+            with self.assertRaisesRegex(ValueError, "query is empty"):
+                getattr(self.live(), call)(" ")
 
 
 class AskTest(LiveTestCase):
-    def test_reads_first_matching_and_newest_pages(self):
-        browser = FakeBrowser(search_page(hit("/t/a.1/post-85", extra="Bài viết #85")))
-        live = self.live(lambda url: thread_page(int(url.partition("page-")[2] or 1), 30), browser)
-        thread = live.ask("pin")["threads"][0]
-        self.assertEqual(thread["pages_read"], [1, 5, 29, 30])
-        self.assertIn("https://voz.vn/t/a.1/post-85", [post["link"] for post in thread["posts"]])
+    def forum(self, total=30, **options):
+        """A thread of `total` pages that, like VOZ, answers /post-N with the page holding that post."""
+
+        def fetch(url):
+            number, post = linked_place(url)
+            return thread_page((int(post) - 1) // 20 + 1 if post else number or 1, total, **options)
+
+        return self.live(fetch)
+
+    def test_reads_first_linked_and_newest_pages(self):
+        for link in ("https://voz.vn/t/a.1/post-85", "https://voz.vn/t/a.1/page-5#post-85"):
+            thread = self.forum().ask(urls=[link])["threads"][0]
+            self.assertEqual(thread["pages_read"], [1, 5, 29, 30])
+            self.assertIn("https://voz.vn/t/a.1/post-85", [post["link"] for post in thread["posts"]])
         self.assertEqual(self.crawler.store.count_posts("https://voz.vn/t/a.1/"), 80)
 
-    def test_size_limit_keeps_opening_post_match_and_newest(self):
-        browser = FakeBrowser(search_page(hit("/t/a.1/post-85", extra="Bài viết #85")))
-        live = self.live(lambda url: thread_page(int(url.partition("page-")[2] or 1), 30, text="dài " * 600), browser)
-        thread = live.ask("pin")["threads"][0]
+    def test_page_links_are_read_and_stay_inside_the_thread(self):
+        for link, pages in (("page-5", [1, 5, 29, 30]), ("page-99", [1, 29, 30]), ("", [1, 29, 30])):
+            with self.subTest(link):
+                self.assertEqual(self.forum().ask(urls=[f"https://voz.vn/t/a.1/{link}"])["threads"][0]["pages_read"], pages)
+
+    def test_links_to_one_thread_are_read_together_without_repeats(self):
+        live = self.forum()
+        result = live.ask(urls=[f"https://voz.vn/t/a.1/post-{n}" for n in (85, 86, 205)])
+        self.assertEqual((result["threads_read"], result["threads"][0]["pages_read"]), (1, [1, 5, 11, 29, 30]))
+        self.assertEqual(len(self.fetched), len(set(self.fetched)))
+        self.assertEqual(len(self.fetched), 5)
+
+    def test_post_from_another_thread_is_reported_not_mixed_in(self):
+        # VOZ answers /t/a.1/post-N with the post's real thread, whatever the link says.
+        other = thread_page(1, 1, thread="b.2")
+        live = self.live({"https://voz.vn/t/a.1/": thread_page(1, 1), "https://voz.vn/t/a.1/post-999": other})
+        thread = live.ask(urls=["https://voz.vn/t/a.1/post-999"])["threads"][0]
+        self.assertEqual((thread["posts_read"], thread["links_not_read"]), (20, ["https://voz.vn/t/a.1/post-999"]))
+
+    def test_page_of_a_missing_post_is_still_read(self):
+        pages = {f"https://voz.vn/t/a.1/{path}": thread_page(n, 9) for path, n in (("", 1), ("page-5", 5), ("page-8", 8), ("page-9", 9))}
+        link = "https://voz.vn/t/a.1/page-5#post-9999"
+        thread = self.live(pages).ask(urls=[link])["threads"][0]
+        self.assertEqual((thread["pages_read"], thread["links_not_read"]), ([1, 5, 8, 9], [link]))
+
+    def test_posts_of_a_merged_thread_are_read(self):
+        # The old address leads to the merged thread, for the first page and for the post alike.
+        live = self.live(lambda url: thread_page(3 if "post-" in url else linked_place(url)[0] or 1, 9, thread="moi.2"))
+        thread = live.ask(urls=["https://voz.vn/t/cu.1/post-51"])["threads"][0]
+        self.assertEqual(thread["pages_read"], [1, 3, 8, 9])
+        self.assertNotIn("links_not_read", thread)
+
+    def test_one_thread_under_two_names_counts_once(self):
+        result = self.forum().ask(urls=[f"https://voz.vn/t/{link}" for link in ("cu.1/post-85", "moi.1/page-7", "1/")], max_threads=1)
+        self.assertEqual((result["threads_read"], result["threads"][0]["pages_read"]), (1, [1, 5, 7, 29, 30]))
+        self.assertNotIn("threads_not_read", result)
+
+    def test_short_post_links_lead_to_their_thread(self):
+        # Web searches also return these.
+        pages = {"https://voz.vn/p/25/": 2, "https://voz.vn/t/a.1/": 1, "https://voz.vn/t/a.1/post-25": 2}
+        result = self.live({url: thread_page(n, 2) for url, n in pages.items()}).ask(urls=["https://voz.vn/p/25/"])
+        self.assertEqual((result["threads"][0]["url"], result["threads"][0]["pages_read"]), ("https://voz.vn/t/a.1/", [1, 2]))
+
+    def test_a_link_from_elsewhere_does_not_lose_the_others(self):
+        result = self.live(lambda _url: thread_page(1, 1)).ask(urls=["https://example.com/", "https://voz.vn/t/a.1/"])
+        self.assertEqual((result["ok"], result["failed"][0]["url"]), (True, "https://example.com/"))
+        self.assertEqual(self.fetched, ["https://voz.vn/t/a.1/"])
+
+    def test_a_page_without_posts_points_to_claude_in_chrome(self):
+        live = self.live(lambda _url: '<html id="XF" data-template="login">Đăng nhập</html>')
+        result = live.ask(urls=["https://voz.vn/t/a.1/"])
+        self.assertEqual((result["ok"], result["threads_read"]), (False, 0))
+        self.assertIn("Claude in Chrome", result["failed"][0]["error"])
+        with self.assertRaisesRegex(VozCrawlerError, "Claude in Chrome"):
+            live.read_pages("https://voz.vn/t/a.1/")
+        self.assertIsNone(self.store.get_thread("https://voz.vn/t/a.1/"))
+
+    def test_size_limit_shares_room_between_a_linked_page_and_the_newest_posts(self):
+        thread = self.forum(text="dài " * 600).ask(urls=["https://voz.vn/t/a.1/page-5"])["threads"][0]
+        ids = {int(post["link"].rsplit("-", 1)[1]) for post in thread["posts"]}
+        self.assertGreater(thread["posts_omitted"], 0)
+        self.assertGreater(len(ids & set(range(81, 101))), 5)
+        self.assertGreater(len(ids & set(range(561, 601))), 5)
+
+    def test_size_limit_keeps_opening_post_linked_and_newest(self):
+        thread = self.forum(text="dài " * 600).ask(urls=["https://voz.vn/t/a.1/post-85"])["threads"][0]
         ids = [int(post["link"].rsplit("-", 1)[1]) for post in thread["posts"]]
         self.assertTrue({1, 85, 600} <= set(ids))
         self.assertEqual(ids, sorted(ids))
         self.assertGreater(thread["posts_omitted"], 0)
         self.assertLessEqual(sum(len(post["text"]) for post in thread["posts"]), RESULT_CHARS)
 
-    def test_trade_boxes_are_read_last(self):
-        browser = FakeBrowser(search_page(hit("/t/ban.1/", box="/f/may-tinh-xach-tay.72/"), hit("/t/hoi.2/")))
-        live = self.live(lambda url: thread_page(1, 1), browser)
-        self.assertEqual(live.ask("pin", max_threads=1)["threads"][0]["url"], "https://voz.vn/t/hoi.2/")
-
-    def test_urls_skip_search_and_one_failure_keeps_the_rest(self):
-        browser = FakeBrowser(error=VerificationNeeded("blocked"))
-        live = self.live({"https://voz.vn/t/a.1/": thread_page(1, 1)}, browser)
+    def test_one_failure_keeps_the_rest(self):
+        live = self.live({"https://voz.vn/t/a.1/": thread_page(1, 1)})
         result = live.ask(urls=["https://voz.vn/t/a.1/page-2", "https://voz.vn/t/gone.2/"])
         self.assertEqual((result["ok"], result["threads_read"], result["failed"][0]["url"]), (True, 1, "https://voz.vn/t/gone.2/"))
 
-    def test_blocked_threads_wait_for_the_user_only_once(self):
-        browser = FakeBrowser(error=VerificationNeeded("chờ"))
-        result = self.live(browser=browser).ask(urls=[f"https://voz.vn/t/a.{n}/" for n in range(3)])
-        self.assertEqual((result["ok"], len(result["failed"]), len(browser.urls)), (False, 3, 1))
+    def test_refusals_and_network_errors_lose_only_what_they_hit(self):
+        # A deleted post is a 404 from requests, a refused page is a VozCrawlerError: both must be survived everywhere.
+        pages = {f"https://voz.vn/t/a.1/{path}": thread_page(n, 3) for path, n in (("", 1), ("page-2", 2), ("page-3", 3))}
+        lost = ["https://voz.vn/p/9999/", "https://voz.vn/t/gone.2/"]
+        for error in (VozCrawlerError("refused"), requests.HTTPError("404"), requests.ConnectionError("offline")):
+
+            def fetch(url, error=error):
+                if url not in pages:
+                    raise error
+                return pages[url]
+
+            with self.subTest(type(error).__name__):
+                live = self.live(fetch)
+                result = live.ask(urls=[*lost, "https://voz.vn/t/a.1/post-9999"])
+                self.assertEqual([item["url"] for item in result["failed"]], lost)
+                self.assertEqual(result["threads"][0]["pages_read"], [1, 2, 3])
+                self.assertEqual(result["threads"][0]["links_not_read"], ["https://voz.vn/t/a.1/post-9999"])
+                self.assertIn("could not be looked up", live.search("pin", box="Android")["note"])
+
+    def test_threads_over_the_limit_are_listed(self):
+        result = self.live(lambda _url: thread_page(1, 1)).ask(urls=[f"https://voz.vn/t/a.{n}/" for n in range(1, 4)], max_threads=2)
+        self.assertEqual((result["threads_read"], result["threads_not_read"]), (2, ["https://voz.vn/t/a.3/"]))
 
 
 class ReadPagesTest(LiveTestCase):

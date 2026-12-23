@@ -7,6 +7,30 @@ from bs4 import BeautifulSoup, Tag
 from .models import ParsedPost, ThreadPage
 
 TELEGRAM_RE = re.compile(r"\bt\(\.\)me/([A-Za-z0-9_]+)\b")
+BASE_URL = "https://voz.vn"
+THREAD_RE = re.compile(r"^(?:https?://(?:www\.)?voz\.vn)?/t/((?:[^/?#]+\.)?\d+)(?=[/?#]|$)")
+SHORT_POST_RE = re.compile(r"^(?:https?://(?:www\.)?voz\.vn)?/p/(\d+)(?=[/?#]|$)")  # Leads to a post without naming its thread.
+
+
+def thread_url(url: str) -> str:
+    """Normalise any VOZ thread or post link to the thread's own URL, rejecting everything else."""
+    match = THREAD_RE.match((url or "").strip())
+    if not match:
+        raise ValueError(f"Not a VOZ thread URL: {url}")
+    return f"{BASE_URL}/t/{match.group(1)}/"
+
+
+def thread_id(url: str) -> str:
+    """The number that identifies a thread. Its words can change, and VOZ ignores them."""
+    return re.split(r"[./]", thread_url(url).rstrip("/"))[-1]
+
+
+def linked_place(url: str) -> tuple[int, str]:
+    """The page number and post id a VOZ link points to; 0 and '' where it names none."""
+    match = THREAD_RE.match(url.strip())
+    rest = url.strip()[match.end() :] if match else ""
+    page, post = re.search(r"/page-(\d+)", rest), re.search(r"[/#]post-(\d+)", rest)
+    return int(page.group(1)) if page else 0, post.group(1) if post else ""
 
 
 def attribute(node: Tag | None, name: str) -> str:
@@ -22,7 +46,17 @@ class VozParser:
         page_count = self._extract_page_count(soup)
         posts = [self._parse_post(article, url) for article in soup.select("article.message")]
         posts = [post for post in posts if post.body_text or post.links or post.images or post.embeds]
-        return ThreadPage(url=url, title=title, page_count=page_count, posts=posts)
+        current = soup.select_one(".pageNav-page--current")
+        number = re.search(r"\d+", current.get_text()) if current else None
+        canonical = attribute(soup.select_one('link[rel="canonical"]'), "href")
+        return ThreadPage(
+            url=url,
+            title=title,
+            page_count=page_count,
+            posts=posts,
+            number=int(number.group()) if number else 1,
+            canonical_url=thread_url(canonical) if THREAD_RE.match(canonical) else "",
+        )
 
     def _extract_title(self, soup: BeautifulSoup) -> str:
         node = soup.select_one("h1.p-title-value") or soup.select_one("h1")

@@ -1,62 +1,48 @@
-"""Live VOZ access: keyword search, active threads, and partial or chunked thread reading."""
+"""Live VOZ access: search links, active threads, and partial or chunked thread reading."""
 
-import asyncio
 import json
-import logging
 import math
-import os
 import re
-import threading
 import time
 import unicodedata
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, ClassVar, Protocol, TypedDict
+from typing import TypedDict
 from urllib.parse import urlencode, urljoin
 
 import requests
 from bs4 import BeautifulSoup, Tag
 
-from .crawler import VozCrawler, VozCrawlerError
-from .models import JsonDict, ListingRow, ParsedPost, PostView, SampledThread, SearchSort, SearchThread, ThreadPage
-from .parser import attribute
+from .crawler import NEEDS_BROWSER, VozCrawler, VozCrawlerError
+from .models import JsonDict, ListingRow, ParsedPost, PostView, SampledThread, SearchSort, ThreadPage
+from .parser import BASE_URL, SHORT_POST_RE, attribute, linked_place, thread_id, thread_url
 
-if TYPE_CHECKING:
-    from playwright.sync_api import Browser, BrowserContext, Page, Playwright
-
-BASE_URL = "https://voz.vn"
 VIETNAM_TIME = timezone(timedelta(hours=7))
-POSTS_PER_PAGE = 20
 # MCP clients cap tool results (Claude Code: 25k tokens), and Vietnamese runs at about 2 characters per token.
 RESULT_CHARS = 36_000
-# Buy/sell boxes hold listings rather than opinions, so questions read them last.
-TRADE_BOX_IDS = {"68", "72", "76", "77", "78", "79", "80", "81", "82"}
 CHUNK_SECONDS = 40
-CLICK_SOLVE_SECONDS = 20
-AUTO_PASS_SECONDS = 5  # Cloudflare often lets the browser through by itself.
-THREAD_RE = re.compile(r"^(?:https?://(?:www\.)?voz\.vn)?/t/((?:[^/?#]+\.)?\d+)(?=[/?#]|$)")
-POST_RE = re.compile(r"/post-(\d+)")
 # Posts made only of these words are bumps or thanks. Short opinions such as "đừng mua" must survive.
 FILLER_RE = re.compile(
     r"(?:(?:cham|hong|book|bookmark|mark|danh dau|oanh dau|lot dep|up|upp|ke|theo doi|thanks|thank|tks|thks|cam on|bac|bro|thim|nhe|a|ah|\.|,|!)\s*)+"
 )
-# MCP servers run tools in parallel threads, but there is one browser window.
-_browser_lock = threading.Lock()
 ANSWER_FORMAT = (
     "Answer in the user's language: a short conclusion first, then opinions for and opinions against, each with the "
     "post date and its link. End with how many threads and posts were read and the source. Only state what the posts "
     "support; if they do not answer the question, say so."
 )
-
-
-class VerificationNeeded(RuntimeError):
-    """VOZ search could not be opened without the user."""
-
-
-class PageSource(Protocol):
-    """Whatever can open a VOZ page that refuses plain requests: the browser window, or a stand-in in tests."""
-
-    def fetch(self, url: str) -> str: ...
+# VOZ refuses its search page to anything but a real browser, so the AI client searches and hands the links back.
+SEARCH_STEPS = (
+    "This server cannot search VOZ itself, so find the threads with your own tools. "
+    "1) If you have the Claude in Chrome tools (their names start with mcp__claude-in-chrome__) and Chrome is connected, open "
+    "search_url in a new tab, collect the result links, and close that tab. If VOZ shows a verification check or a login "
+    "there, do not try to pass it: use step 2. "
+    "2) Otherwise do not ask the user to connect Chrome: search the web with web_query using your own web search tool, and "
+    "say in the answer that web search was used and that the newest posts may be missing. "
+    "Then call ask_voz with urls set to the best links, exactly as found: a /post-N or /page-N ending makes it read that "
+    "page too. It reads 3 threads, or up to 6 with max_threads. Skip buy/sell listings unless the question is about prices. "
+    "If nothing is found, retry with fewer or different keywords, because VOZ requires every one to match. "
+    "If you have neither tool, tell the user that VOZ could not be searched."
+)
 
 
 class Box(TypedDict):
@@ -67,14 +53,6 @@ class Box(TypedDict):
 
 class ChosenBox(Box, total=False):
     other_matching_boxes: list[Box]
-
-
-def thread_url(url: str) -> str:
-    """Normalise any VOZ thread or post link to the thread's own URL, rejecting everything else."""
-    match = THREAD_RE.match((url or "").strip())
-    if not match:
-        raise ValueError(f"Not a VOZ thread URL: {url}")
-    return f"{BASE_URL}/t/{match.group(1)}/"
 
 
 def plain(value: str) -> str:
@@ -129,77 +107,6 @@ def parse_listing(html: str) -> list[ListingRow]:
     return rows
 
 
-def parse_search_results(html: str) -> list[SearchThread]:
-    """Parse search hits and group them by thread, keeping the order VOZ ranked them in."""
-    threads: dict[str, SearchThread] = {}
-    for row in BeautifulSoup(html, "html.parser").select(".contentRow"):
-        link = row.select_one(".contentRow-title a[href]")
-        if not link:
-            continue
-        href = attribute(link, "href")
-        try:
-            url = thread_url(href)
-        except ValueError:
-            continue
-        for label in link.select(".label, .label-append"):
-            label.decompose()
-        minor = _text(row.select_one(".contentRow-minor"))
-        box = row.select_one(".contentRow-minor a[href^='/f/'], .contentRow-minor a[href^='/s/']")
-        box_id = re.search(r"(\d+)/?$", attribute(box, "href"))
-        number = re.search(r"Bài viết\s*#([\d.,]+)", minor)
-        replies = re.search(r"Trả lời:\s*([\d.,]+\s*[KM]?)", minor)
-        post_id = POST_RE.search(href)
-        thread = threads.setdefault(
-            url,
-            {"title": _text(link), "url": url, "box": _text(box), "box_id": box_id.group(1) if box_id else "", "matches": []},
-        )
-        if replies:
-            thread["replies"] = parse_count(replies.group(1))
-        thread["matches"].append(
-            {
-                "link": urljoin(BASE_URL, href),
-                "post_id": post_id.group(1) if post_id else "",
-                "post_number": parse_count(number.group(1)) if number else 1,
-                "author": _text(row.select_one(".contentRow-minor .username")),
-                "posted_at": _time(row.select_one("time")),
-                "excerpt": _text(row.select_one(".contentRow-snippet")),
-            }
-        )
-    return list(threads.values())
-
-
-def page_state(html: str) -> str:
-    """Classify a page opened in the browser: 'ready', 'error', 'login', or 'challenge' (Cloudflare or loading)."""
-    root = BeautifulSoup(html, "html.parser").select_one("html#XF")
-    if "_cf_chl_opt" in html or not root:
-        return "challenge"
-    # Login prompts, including two-step codes, replace the page's own template.
-    template = attribute(root, "data-template")
-    return "login" if template.startswith("login") else "error" if template == "error" else "ready"
-
-
-async def _click_solve_async(endpoint: str, url: str) -> bool:
-    """Click-solve VOZ's Cloudflare check on the already-open tab, via a second CDP connection.
-
-    playwright-captcha is async-only while BrowserSession drives sync Playwright, so this runs on its
-    own event loop in a worker thread (see BrowserSession._try_click_solve) and acts on the same tab
-    the sync session opened. Exiting async_playwright only disconnects this client; the browser stays up.
-    """
-    from playwright.async_api import async_playwright
-    from playwright_captcha import CaptchaType, ClickSolver, FrameworkType
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.connect_over_cdp(endpoint, timeout=10_000)
-        for page in (p for ctx in browser.contexts for p in ctx.pages if p.url == url):
-            if "_cf_chl_opt" in await page.content():
-                break
-        else:  # Never touch a tab that is not blocked.
-            return False
-        async with ClickSolver(framework=FrameworkType.PLAYWRIGHT, page=page, max_attempts=1, attempt_delay=1) as solver:
-            await solver.solve_captcha(captcha_container=page, captcha_type=CaptchaType.CLOUDFLARE_INTERSTITIAL)
-    return True
-
-
 def heat(row: ListingRow, now: datetime) -> float:
     """Rank by replies and views per hour of age, fading out threads that have gone quiet."""
 
@@ -214,135 +121,9 @@ def heat(row: ListingRow, now: datetime) -> float:
     return activity / math.pow(age + 2, 1.2) * math.pow(0.5, quiet / 6)
 
 
-class BrowserSession:
-    """Opens VOZ pages in the dedicated browser window, waiting while the user passes a check there."""
-
-    # When and why the user was last waited for in vain, shared by every session because the window is.
-    _last_block: ClassVar[tuple[float, str]] = (0.0, "")
-
-    def __init__(self, crawler: VozCrawler, wait_seconds: float | None = None) -> None:
-        self.crawler = crawler
-        self.wait_seconds = wait_seconds if wait_seconds is not None else float(os.environ.get("VOZ_VERIFY_WAIT_SECONDS", "60"))
-
-    def fetch(self, url: str) -> str:
-        requested = time.monotonic()
-        with _browser_lock:
-            blocked_at, reason = BrowserSession._last_block
-            if blocked_at > requested:  # The call ahead of this one just waited for the user in vain.
-                raise VerificationNeeded(reason)
-            try:
-                return self._fetch(url)
-            except VerificationNeeded as exc:
-                BrowserSession._last_block = (time.monotonic(), str(exc))
-                raise
-
-    def _fetch(self, url: str) -> str:
-        endpoint = self.crawler.cdp_manager.primary_url()
-        if not endpoint:
-            raise VerificationNeeded("Không mở được cửa sổ trình duyệt riêng (cần Chrome, Edge, Brave hoặc Cốc Cốc).")
-        try:
-            from playwright.sync_api import Error as PlaywrightError
-            from playwright.sync_api import sync_playwright
-        except ImportError as exc:
-            raise VerificationNeeded("Chưa cài thư viện playwright.") from exc
-        try:
-            with sync_playwright() as playwright:
-                browser = self._connect(playwright, endpoint, PlaywrightError)
-                context = browser.contexts[0] if browser.contexts else browser.new_context()
-                return self._open(context, url, PlaywrightError, endpoint)
-        except PlaywrightError as exc:
-            raise VerificationNeeded(f"Trình duyệt riêng gặp lỗi: {str(exc).splitlines()[0]}") from exc
-
-    def _connect(self, playwright: "Playwright", endpoint: str, error_type: type[Exception]) -> "Browser":
-        deadline = time.monotonic() + 10
-        while True:
-            try:
-                return playwright.chromium.connect_over_cdp(endpoint, timeout=10_000)
-            except error_type:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.5)
-
-    def _captcha_mode(self) -> str:
-        return os.environ.get("VOZ_CAPTCHA_SOLVER", "").strip().lower()
-
-    def _try_click_solve(self, endpoint: str, url: str) -> bool:
-        """Best-effort one-shot click solve; failure just falls back to waiting for the user."""
-        outcome: dict[str, bool] = {}
-
-        def run() -> None:
-            try:
-                outcome["ok"] = asyncio.run(asyncio.wait_for(_click_solve_async(endpoint, url), CLICK_SOLVE_SECONDS))
-            except Exception as exc:  # noqa: BLE001 - Solver not installed, CDP refused, challenge unsolved: keep waiting.
-                logging.getLogger(__name__).warning("Click solver failed: %s: %s", type(exc).__name__, exc)
-
-        worker = threading.Thread(target=run, daemon=True)
-        worker.start()
-        worker.join(timeout=CLICK_SOLVE_SECONDS + 10)  # Extra time to disconnect.
-        return not worker.is_alive() and outcome.get("ok", False)
-
-    def _open(self, context: "BrowserContext", url: str, error_type: type[Exception], endpoint: str = "") -> str:
-        page = next((p for p in context.pages if p.url.startswith(f"{BASE_URL}/") and self._state(p, error_type) in ("challenge", "login")), None)
-        page = page or context.new_page()
-        state = "challenge"
-        shown = False
-        try:
-            page.goto(url, wait_until="domcontentloaded", timeout=self.crawler.timeout_seconds * 1000)
-            deadline = time.monotonic() + self.wait_seconds
-            asked = False
-            tried_solver = False
-            blocked_since = time.monotonic()
-            while True:
-                html = self._html(page, error_type)
-                state = page_state(html)
-                if state in ("ready", "error"):
-                    if asked:  # Passing a check can land on another page, so load the requested one again.
-                        page.goto(url, wait_until="domcontentloaded", timeout=self.crawler.timeout_seconds * 1000)
-                        asked = False
-                        continue
-                    if state == "error":
-                        message = _text(BeautifulSoup(html, "html.parser").select_one(".p-body-pageContent .blockMessage"))
-                        raise VerificationNeeded(f"VOZ báo lỗi: {message or 'không rõ nguyên nhân'}")
-                    return html
-                if not asked:
-                    page.bring_to_front()
-                    asked = True
-                    blocked_since = time.monotonic()
-                waited = time.monotonic() - blocked_since >= min(AUTO_PASS_SECONDS, self.wait_seconds)
-                if waited and "_cf_chl_opt" in html and self._captcha_mode() == "click" and not tried_solver and endpoint:
-                    tried_solver = True
-                    self._try_click_solve(endpoint, page.url)
-                    deadline = time.monotonic() + self.wait_seconds  # The user still gets the full wait.
-                    continue
-                if not shown and (waited or state == "login"):
-                    shown = True
-                    self.crawler.cdp_manager.reveal(endpoint)
-                    deadline = time.monotonic() + self.wait_seconds  # Counted from when the user can see the window.
-                if time.monotonic() >= deadline:
-                    break
-                page.wait_for_timeout(1000)
-            what = "đăng nhập" if state == "login" else "bấm xác minh"
-            raise VerificationNeeded(f"VOZ đang chờ bạn {what} trong cửa sổ trình duyệt riêng (đã chờ {self.wait_seconds:.0f} giây).")
-        finally:
-            if shown:
-                self.crawler.cdp_manager.conceal(endpoint)
-            if state in ("ready", "error"):  # Otherwise leave the tab open so the user can finish the check later.
-                page.close()
-
-    def _state(self, page: "Page", error_type: type[Exception]) -> str:
-        return page_state(self._html(page, error_type))
-
-    def _html(self, page: "Page", error_type: type[Exception]) -> str:
-        try:
-            return page.content()
-        except error_type:  # The page is navigating; page_state counts an empty page as a challenge.
-            return ""
-
-
 class LiveVoz:
-    def __init__(self, crawler: VozCrawler, browser: PageSource | None = None) -> None:
+    def __init__(self, crawler: VozCrawler) -> None:
         self.crawler = crawler
-        self.browser = browser or BrowserSession(crawler)
         self.http = requests.Session()
         self._last_request = 0.0
 
@@ -355,105 +136,115 @@ class LiveVoz:
         sort: SearchSort = "relevance",
         newer_than_days: int | None = None,
         title_only: bool = False,
-        limit: int = 10,
     ) -> JsonDict:
+        """Prepare the VOZ search page and a web query. The AI client runs one of them, as next_step explains."""
         query = (query or "").strip()
         if not query:
             raise ValueError("query is empty")
         params: dict[str, str | int] = {"keywords": query, "search_type": "post", "order": sort}
-        result: JsonDict = {"query": query, "searched_at": self._now().isoformat(timespec="seconds")}
+        result: JsonDict = {"needs_search": True, "query": query}
+        notes = []
         if newer_than_days:
             params["c[newer_than]"] = (self._now() - timedelta(days=newer_than_days)).date().isoformat()
         if title_only:
             params["c[title_only]"] = 1
-        try:
-            if box:
+        if box:
+            try:
                 chosen = self._resolve_box(box)
+            except (VozCrawlerError, requests.RequestException):
+                notes.append(f"The box '{box}' could not be looked up, so search_url covers every box.")
+            else:
                 result.update(chosen)
                 params.update({"c[nodes][0]": chosen["box_id"], "c[child_nodes]": 1})
-            html = self.browser.fetch(f"{BASE_URL}/search/search?{urlencode(params)}")
-        except VerificationNeeded as exc:
-            return {**result, **self._web_fallback(query, str(exc))}
-        threads = parse_search_results(html)
-        result.update({"ok": True, "source": "Tìm trực tiếp trên VOZ", "threads": threads[: max(limit, 1)]})
-        if not threads:
-            result["note"] = "No thread matches every keyword. Retry with fewer or different keywords before telling the user nothing exists."
+        result["search_url"] = f"{BASE_URL}/search/search?{urlencode(params)}"
+        result["web_query"] = f"site:voz.vn/t {query}"
+        if box or newer_than_days or title_only or sort != "relevance":
+            notes.append(
+                "Only search_url applies box, sort, newer_than_days and title_only. After a web search, apply them yourself: "
+                "use your tool's own filters if it has any, and check the box and the post dates."
+            )
+        if notes:
+            result["note"] = " ".join(notes)
+        result["next_step"] = SEARCH_STEPS
         return result
-
-    def _web_fallback(self, query: str, reason: str) -> JsonDict:
-        return {
-            "ok": False,
-            "needs_web_search": True,
-            "reason": reason,
-            "web_query": f"site:voz.vn/t {query}",
-            "next_step": (
-                "Search the web with your own search tool using web_query, then call ask_voz with urls set to the voz.vn "
-                "thread links you found. Tell the user the reason above, that web search was used instead, and that "
-                "the newest posts may be missing. If you have no web search tool, relay the reason and stop."
-            ),
-        }
 
     # -- question answering ---------------------------------------------------------------------
 
     def ask(self, query: str = "", urls: list[str] | None = None, box: str | None = None, max_threads: int = 3) -> JsonDict:
-        max_threads = min(max(max_threads, 1), 6)
-        if urls:
-            unique = dict.fromkeys(thread_url(url) for url in urls)
-            targets: list[SearchThread] = [{"title": "", "url": url, "box": "", "box_id": "", "matches": []} for url in unique]
-            result: JsonDict = {"ok": True, "query": query, "source": "Đọc trực tiếp từ link VOZ được cung cấp"}
-        else:
-            result = self.search(query, box=box, limit=50)
-            if not result["ok"]:
-                return result
-            targets = result.pop("threads")
-            if not box:
-                targets.sort(key=lambda thread: thread["box_id"] in TRADE_BOX_IDS)
-        chosen, skipped = targets[:max_threads], targets[max_threads:]
+        if not urls:
+            return self.search(query, box=box)
+        links: dict[str, list[str]] = {}  # The links to each thread, by thread id, in the order given.
         threads: list[SampledThread] = []
         failed: list[dict[str, str]] = []
-        blocked = ""
-        for target in chosen:
-            if blocked:  # The user is away: do not wait again for every thread.
-                failed.append({"url": target["url"], "error": blocked})
-                continue
+        for url in urls:
             try:
-                threads.append(self._sample_thread(target, RESULT_CHARS // len(chosen)))
-            except (VozCrawlerError, VerificationNeeded, requests.RequestException) as exc:
-                blocked = str(exc) if isinstance(exc, VerificationNeeded) else ""
-                failed.append({"url": target["url"], "error": str(exc)})
-        result.update(
-            {
-                "ok": bool(threads) or not chosen,
-                "threads": threads,
-                "threads_read": len(threads),
-                "posts_read": sum(thread["posts_read"] for thread in threads),
-                "answer_format": ANSWER_FORMAT,
-            }
-        )
+                link = self._full_link(url)
+                links.setdefault(thread_id(link), []).append(link)
+            except (ValueError, VozCrawlerError, requests.RequestException) as exc:  # One bad link must not lose the others.
+                failed.append({"url": url, "error": str(exc)})
+        max_threads = min(max(max_threads, 1), 6)
+        groups = list(links.values())
+        chosen, skipped = groups[:max_threads], [thread_url(group[0]) for group in groups[max_threads:]]
+        for group in chosen:
+            url = thread_url(group[0])
+            try:
+                threads.append(self._sample_thread(url, group, RESULT_CHARS // len(chosen)))
+            except (VozCrawlerError, requests.RequestException) as exc:
+                failed.append({"url": url, "error": str(exc)})
+        result: JsonDict = {
+            "ok": bool(threads),
+            "query": query,
+            "threads": threads,
+            "threads_read": len(threads),
+            "posts_read": sum(thread["posts_read"] for thread in threads),
+            "answer_format": ANSWER_FORMAT,
+        }
         if failed:
             result["failed"] = failed
         if skipped:
-            result["other_threads"] = [{"title": t["title"], "url": t["url"]} for t in skipped[:10]]
+            result["threads_not_read"] = skipped
         return result
 
-    def _sample_thread(self, target: SearchThread, budget: int) -> SampledThread:
-        """Read the first page, the page of the best match, and the two newest pages."""
-        url = target["url"]
+    def _sample_thread(self, url: str, links: list[str], budget: int) -> SampledThread:
+        """Read the first page, the page each link points to, and the two newest pages."""
         first = self._thread_page(url, 1)
-        wanted = {first.page_count - 1, first.page_count}
-        if target["matches"]:
-            wanted.add((target["matches"][0]["post_number"] - 1) // POSTS_PER_PAGE + 1)
-        numbers = sorted(n for n in wanted if 1 < n <= first.page_count)
-        pages = [first] + [self._thread_page(url, number) for number in numbers]
+        by_number = {1: first}
+        linked_posts: set[str] = set()
+        linked_pages: set[int] = set()
+        links_not_read: list[str] = []
+        for link in links:
+            number, post_id = linked_place(link)
+            number = min(number, first.page_count)
+            if post_id:
+                linked_posts.add(post_id)
+                if post_id in {post.post_id for page in by_number.values() for post in page.posts}:
+                    continue
+                try:
+                    page = self._post_page(first, url, post_id)
+                    by_number.setdefault(page.number, page)
+                    continue
+                except (VozCrawlerError, requests.RequestException):  # The post is gone: its page may still be there.
+                    links_not_read.append(link)
+            if number:
+                by_number[number] = by_number.get(number) or self._thread_page(url, number)
+                linked_pages.add(number)
+        for number in (first.page_count - 1, first.page_count):
+            if number > 1 and number not in by_number:
+                by_number[number] = self._thread_page(url, number)
+        numbers = sorted(by_number)
+        pages = [by_number[number] for number in numbers]
         self._archive(url, first, pages)
 
         posts = self._unique_posts(pages)
-        matched = {match["post_id"] for match in target["matches"]}
-        useful = [post for post in posts if post.post_id in matched or not self._is_noise(post)]
-        # Under a size limit, keep the opening post, then the search hits, then the newest posts.
+        useful = [post for post in posts if post.post_id in linked_posts or not self._is_noise(post)]
+        # Under a size limit, keep the opening post and the linked posts, then take turns between linked pages and the newest posts.
+        on_linked_page = {post.post_id for number in linked_pages for post in by_number[number].posts}
+        from_pages = [i for i, post in enumerate(useful) if post.post_id in on_linked_page]
+        newest = [i for i, post in reversed(list(enumerate(useful))) if post.post_id not in on_linked_page]
+        turn = {index: place for group in (from_pages, newest) for place, index in enumerate(group)}
         ranked = sorted(
             range(len(useful)),
-            key=lambda i: (useful[i] is not posts[0], useful[i].post_id not in matched, -i),
+            key=lambda i: (useful[i] is not posts[0], useful[i].post_id not in linked_posts, turn[i]),
         )
         kept: dict[int, PostView] = {}
         used = 0
@@ -465,16 +256,19 @@ class LiveVoz:
                 break
             kept[index] = view
             used += size
-        return {
+        thread: SampledThread = {
             "title": first.title,
             "url": url,
             "pages_total": first.page_count,
-            "pages_read": [1, *numbers],
+            "pages_read": numbers,
             "posts_read": len(posts),
             "posts_omitted": len(useful) - len(kept),
             "filler_posts_skipped": len(posts) - len(useful),
             "posts": [kept[index] for index in sorted(kept)],
         }
+        if links_not_read:
+            thread["links_not_read"] = links_not_read
+        return thread
 
     # -- full reading for research --------------------------------------------------------------
 
@@ -548,7 +342,7 @@ class LiveVoz:
         for number in range(1, pages + 1):
             try:
                 found = parse_listing(self._get(base if number == 1 else f"{base}page-{number}"))
-            except (VozCrawlerError, VerificationNeeded, requests.RequestException):
+            except (VozCrawlerError, requests.RequestException):
                 if not rows:
                     raise
                 break
@@ -574,22 +368,40 @@ class LiveVoz:
         return datetime.now(VIETNAM_TIME)
 
     def _get(self, url: str) -> str:
-        """Fetch a public page politely; use the browser window only when VOZ refuses the plain request."""
+        """Fetch a public page, pausing between requests."""
         pause = self.crawler.delay_seconds - (time.monotonic() - self._last_request)
         if pause > 0:
             time.sleep(pause)
         try:
             return self.crawler._fetch(self.http, url)
-        except VozCrawlerError:
-            return self.browser.fetch(url)
         finally:
             self._last_request = time.monotonic()
 
-    def _thread_page(self, url: str, number: int) -> ThreadPage:
-        page = self.crawler.parser.parse_thread_page(self._get(url if number == 1 else f"{url}page-{number}"), url)
+    def _read_page(self, page_url: str, url: str) -> ThreadPage:
+        page = self.crawler.parser.parse_thread_page(self._get(page_url), url)
         if not page.posts:
-            raise VozCrawlerError(f"No readable posts on page {number} of {url}")
+            raise VozCrawlerError(f"No readable posts on {page_url}. {NEEDS_BROWSER}")
         return page
+
+    def _thread_page(self, url: str, number: int) -> ThreadPage:
+        return self._read_page(url if number == 1 else f"{url}page-{number}", url)
+
+    def _post_page(self, first: ThreadPage, url: str, post_id: str) -> ThreadPage:
+        """Let VOZ find the page a post is on. It follows a post id anywhere, even into another thread."""
+        page = self._read_page(f"{url}post-{post_id}", url)
+        if page.canonical_url != first.canonical_url:
+            raise VozCrawlerError(f"Post {post_id} is not in {url}")
+        return page
+
+    def _full_link(self, url: str) -> str:
+        """Turn a short /p/N link into one that names its thread; other links only have to be VOZ thread links."""
+        url = (url or "").strip()
+        short = SHORT_POST_RE.match(url)
+        if not short:
+            thread_url(url)
+            return url
+        page = self._read_page(f"{BASE_URL}/p/{short.group(1)}/", url)
+        return f"{thread_url(page.canonical_url)}post-{short.group(1)}"
 
     def _archive(self, url: str, first: ThreadPage, pages: list[ThreadPage]) -> None:
         self.crawler.store.save_thread_page(

@@ -6,7 +6,7 @@ from typing import get_args
 
 from .crawler import VozCrawler
 from .live import LiveVoz
-from .models import CrawlMode, SearchSort
+from .models import SearchSort
 from .storage import ArchiveStore
 
 
@@ -34,12 +34,10 @@ def main() -> None:
 
     read = sub.add_parser("read-thread")
     read.add_argument("url")
-    read.add_argument("--mode", default="auto", choices=get_args(CrawlMode))
     read.add_argument("--max-pages", type=positive_int)
 
     summary = sub.add_parser("summarize-thread")
     summary.add_argument("url")
-    summary.add_argument("--mode", default="auto", choices=get_args(CrawlMode))
 
     search = sub.add_parser("search-archive")
     search.add_argument("query")
@@ -52,31 +50,26 @@ def main() -> None:
 
     links = sub.add_parser("extract-links")
     links.add_argument("url")
-    links.add_argument("--mode", default="auto", choices=get_args(CrawlMode))
 
     packet = sub.add_parser("build-thread-packet")
     packet.add_argument("url")
-    packet.add_argument("--mode", default="auto", choices=get_args(CrawlMode))
     packet.add_argument("--max-posts", type=positive_int)
 
     digest = sub.add_parser("topic-digest")
     digest.add_argument("url")
     digest.add_argument("topic")
-    digest.add_argument("--mode", default="auto", choices=get_args(CrawlMode))
     digest.add_argument("--max-posts", type=positive_int, default=200)
 
-    ask = sub.add_parser("ask", help="search VOZ live and read the best threads")
-    ask.add_argument("query")
-    ask.add_argument("--box")
+    ask = sub.add_parser("ask", help="read the useful parts of the VOZ threads you link to")
+    ask.add_argument("urls", nargs="+", metavar="url")
     ask.add_argument("--max-threads", type=positive_int, default=3)
 
-    live = sub.add_parser("search", help="search VOZ live and list threads")
+    live = sub.add_parser("search", help="print the VOZ search link and web query for some keywords")
     live.add_argument("query")
     live.add_argument("--box")
     live.add_argument("--sort", default="relevance", choices=get_args(SearchSort))
     live.add_argument("--newer-than-days", type=positive_int)
     live.add_argument("--title-only", action="store_true")
-    live.add_argument("--limit", type=positive_int, default=10)
 
     hot = sub.add_parser("hot", help="list the most active threads right now")
     hot.add_argument("--box")
@@ -91,7 +84,7 @@ def main() -> None:
     crawler = build_crawler(args)
     result: object
     if args.command == "ask":
-        result = LiveVoz(crawler).ask(args.query, box=args.box, max_threads=args.max_threads)
+        result = LiveVoz(crawler).ask(urls=args.urls, max_threads=args.max_threads)
     elif args.command == "search":
         result = LiveVoz(crawler).search(
             args.query,
@@ -99,26 +92,25 @@ def main() -> None:
             sort=args.sort,
             newer_than_days=args.newer_than_days,
             title_only=args.title_only,
-            limit=args.limit,
         )
     elif args.command == "hot":
         result = LiveVoz(crawler).hot(box=args.box, topic=args.topic, limit=args.limit)
     elif args.command == "read-pages":
         result = LiveVoz(crawler).read_pages(args.url, start_page=args.start_page)
     elif args.command == "read-thread":
-        result = crawler.read_thread(args.url, mode=args.mode, max_pages=args.max_pages)
+        result = crawler.read_thread(args.url, max_pages=args.max_pages)
     elif args.command == "summarize-thread":
-        result = crawler.summarize_thread(args.url, mode=args.mode)
+        result = crawler.summarize_thread(args.url)
     elif args.command == "search-archive":
         result = crawler.store.search_archive(args.query, limit=args.limit)
     elif args.command == "search-archive-grouped":
         result = crawler.store.search_archive_grouped(args.query, limit_per_group=args.limit_per_group, max_matches=args.max_matches)
     elif args.command == "extract-links":
-        result = crawler.extract_links(args.url, mode=args.mode)
+        result = crawler.extract_links(args.url)
     elif args.command == "build-thread-packet":
-        result = crawler.build_thread_packet(args.url, mode=args.mode, max_posts=args.max_posts)
+        result = crawler.build_thread_packet(args.url, max_posts=args.max_posts)
     elif args.command == "topic-digest":
-        result = crawler.topic_digest(args.url, topic=args.topic, mode=args.mode, max_posts=args.max_posts)
+        result = crawler.topic_digest(args.url, topic=args.topic, max_posts=args.max_posts)
     else:
         raise SystemExit(f"Unknown command: {args.command}")
     print(json.dumps(result, ensure_ascii=False, indent=2))

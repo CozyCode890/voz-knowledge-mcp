@@ -2,9 +2,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, TypedDict
 
 # The allowed values live here once: type checks, MCP tool schemas and CLI choices all read them.
-SourceMode = Literal["public", "browser"]
-CrawlMode = Literal["auto", "public", "browser"]
-ArchiveSource = Literal["public", "browser", "live"]
+ArchiveSource = Literal["public", "live", "browser"]  # "browser" is no longer written, but older archives hold it.
 SearchSort = Literal["relevance", "date"]
 AssetType = Literal["link", "image"]
 
@@ -29,6 +27,8 @@ class ThreadPage:
     title: str
     page_count: int
     posts: list[ParsedPost] = field(default_factory=list)
+    number: int = 1
+    canonical_url: str = ""  # The thread VOZ really served, which can differ from the one asked for.
 
 
 # -- archive rows -----------------------------------------------------------------------------------
@@ -116,15 +116,12 @@ class CompactPost(TypedDict):
 
 class CrawlNotes(TypedDict, total=False):
     json_path: str
-    public_fallback_error: str
-    browser_fallback_error: str
 
 
 class CrawlResult(CrawlNotes):
     ok: Literal[True]
     thread_url: str
     title: str
-    source_mode: SourceMode
     pages_read: int
     posts_saved: int
     posts: list[PostRow]
@@ -150,27 +147,6 @@ class ListingRow(TypedDict):
     last_post_at: str
 
 
-class SearchMatch(TypedDict):
-    link: str
-    post_id: str
-    post_number: int
-    author: str
-    posted_at: str
-    excerpt: str
-
-
-class SearchCounters(TypedDict, total=False):
-    replies: int
-
-
-class SearchThread(SearchCounters):
-    title: str
-    url: str
-    box: str
-    box_id: str
-    matches: list[SearchMatch]
-
-
 class ReplyContext(TypedDict, total=False):
     replying_to: str
 
@@ -182,7 +158,11 @@ class PostView(ReplyContext):
     text: str
 
 
-class SampledThread(TypedDict):
+class UnreadLinks(TypedDict, total=False):
+    links_not_read: list[str]
+
+
+class SampledThread(UnreadLinks):
     title: str
     url: str
     pages_total: int

@@ -18,7 +18,6 @@ select = [
 ]
 ignore = [
     "PT009", "PT027", # the suite uses unittest, not pytest
-    "S603", # the browser command is a list built from fixed paths
     "RUF001", "RUF002", "RUF003", # Vietnamese text
 ]
 
@@ -36,10 +35,6 @@ files = ["voz_knowledge_mcp", "tests"]
 strict = true
 warn_unreachable = true
 enable_error_code = ["exhaustive-match", "possibly-undefined", "redundant-expr", "truthy-bool"]
-
-[[tool.mypy.overrides]]
-module = "playwright_captcha.*" # Ships no type information.
-ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = "tests.*" # Test bodies are checked, but test methods need no annotations.
