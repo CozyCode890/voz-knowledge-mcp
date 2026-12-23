@@ -126,7 +126,9 @@ python -m voz_knowledge_mcp.cli topic-digest "https://voz.vn/t/example.123/" "fa
 
 ## Live Search
 
-VOZ protects its search page with a Cloudflare check, so keyword search runs in a separate browser window with its own profile under `archive/browser-profiles/`. It never uses your everyday browser profile. The check often passes by itself. When it does not, or when VOZ asks for a login, finish it by hand in that window; this project does not solve or bypass it.
+VOZ protects its search page with a Cloudflare check, so keyword search runs in a separate browser window with its own profile under `archive/browser-profiles/`. It never uses your everyday browser profile. The check often passes by itself. When it does not, or when VOZ asks for a login, finish it by hand in that window.
+
+Optionally, set `VOZ_CAPTCHA_SOLVER=click` to let [playwright-captcha](https://pypi.org/project/playwright-captcha/) try to click the checkbox on Cloudflare's full-page check once, for up to 20 seconds, before falling back to the full manual wait. It is off by default, never handles logins, and only acts when that check has not passed by itself after 5 seconds. Failures are logged as warnings. Click solving works best with stealth browsers (Patchright/Camoufox); with the stock Chromium CDP browser it may still fail, in which case the manual wait applies as before. Only enable it for VOZ access you are permitted to automate.
 
 If nobody finishes the check within 60 seconds (`VOZ_VERIFY_WAIT_SECONDS`), the tool returns `needs_web_search: true` with a query. The AI client then uses its own web search and passes the links back through `ask_voz(urls=[...])`. Results found that way may miss the newest posts.
 
@@ -239,7 +241,7 @@ VOZ_ARCHIVE_DB=my-archive/voz_archive.sqlite
 
 ## Limitations
 
-- This project does not bypass VOZ permissions or login requirements.
+- This project does not bypass VOZ permissions or login requirements. The opt-in `VOZ_CAPTCHA_SOLVER=click` path only clicks a Cloudflare challenge checkbox in the dedicated browser profile; it does not log in or grant access to restricted content.
 - It does not store VOZ passwords.
 - It does not use cookies by default.
 - It does not OCR or interpret screenshots in v1.

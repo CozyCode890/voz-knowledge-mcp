@@ -1,4 +1,6 @@
+import asyncio
 import json
+import os
 import tempfile
 import threading
 import time
@@ -11,6 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 from voz_knowledge_mcp.crawler import VozCrawler, VozCrawlerError
 from voz_knowledge_mcp.live import (
+    _click_solve_async,
     RESULT_CHARS,
     BrowserSession,
     VIETNAM_TIME,
@@ -329,6 +332,7 @@ class FakePage:
         return self.htmls.pop(0) if len(self.htmls) > 1 else self.htmls[0]
 
     def goto(self, url, **_kwargs):
+        self.url = url
         self.visits.append(url)
 
     def bring_to_front(self):
@@ -344,9 +348,9 @@ class FakePage:
 class BrowserTabTest(LiveTestCase):
     CHECK = "<html><script>window._cf_chl_opt={}</script></html>"
 
-    def open(self, pages, new=None, wait=5):
+    def open(self, pages, new=None, wait=5, endpoint=""):
         context = SimpleNamespace(pages=pages, new_page=lambda: new or self.fail("opened another tab"))
-        return BrowserSession(self.crawler, wait)._open(context, "https://voz.vn/t/a.1/", RuntimeError)
+        return BrowserSession(self.crawler, wait)._open(context, "https://voz.vn/t/a.1/", RuntimeError, endpoint)
 
     def test_blocked_thread_tab_is_reused(self):
         tab = FakePage("https://voz.vn/t/cu.9/", self.CHECK)
@@ -359,6 +363,114 @@ class BrowserTabTest(LiveTestCase):
         tab = FakePage("about:blank", code, code, code, results())
         self.open([], new=tab)
         self.assertEqual(len(tab.visits), 2)  # The first load, then one reload after the login is complete.
+
+    def test_click_solver_waits_for_a_real_check_that_does_not_pass_by_itself(self):
+        opted_in = patch.dict(os.environ, {"VOZ_CAPTCHA_SOLVER": "click"})
+        with opted_in, patch.object(BrowserSession, "_try_click_solve") as solve:
+            self.open([], new=FakePage("about:blank", self.CHECK, results()), endpoint="http://127.0.0.1:9222")
+            with patch("voz_knowledge_mcp.live.AUTO_PASS_SECONDS", 0):  # Still loading, so not a Cloudflare page.
+                self.open([], new=FakePage("about:blank", "<html></html>", results()), endpoint="http://127.0.0.1:9222")
+        solve.assert_not_called()
+
+    def test_click_solver_only_touches_the_blocked_tab(self):
+        used = []
+
+        class Context:
+            def __init__(self, value):
+                self.value = value
+
+            async def __aenter__(self):
+                return self.value
+
+            async def __aexit__(self, *_exc):
+                pass
+
+        def tab(url, html):
+            async def content():
+                return html
+
+            return SimpleNamespace(url=url, content=content)
+
+        def solver(page, **_kwargs):
+            async def solve_captcha(**_kwargs):
+                used.append(page)
+
+            return Context(SimpleNamespace(solve_captcha=solve_captcha))
+
+        url = "https://voz.vn/t/a.1/"
+        ready, blocked = tab(url, results()), tab(url, self.CHECK)
+        other = tab("https://voz.vn/t/b.2/", self.CHECK)
+        pages = [other, ready, blocked]
+
+        async def connect(*_args, **_kwargs):
+            return SimpleNamespace(contexts=[SimpleNamespace(pages=pages)])
+
+        playwright = SimpleNamespace(chromium=SimpleNamespace(connect_over_cdp=connect))
+        fakes = {
+            "playwright.async_api": SimpleNamespace(async_playwright=lambda: Context(playwright)),
+            "playwright_captcha": SimpleNamespace(
+                CaptchaType=SimpleNamespace(CLOUDFLARE_INTERSTITIAL="i"), ClickSolver=solver, FrameworkType=SimpleNamespace(PLAYWRIGHT="p")
+            ),
+        }
+        with patch.dict("sys.modules", fakes):
+            self.assertTrue(asyncio.run(_click_solve_async("http://127.0.0.1:9222", url)))
+            pages.remove(blocked)
+            self.assertFalse(asyncio.run(_click_solve_async("http://127.0.0.1:9222", url)))
+        self.assertEqual(used, [blocked])
+
+    def test_click_solver_runs_once_when_opted_in(self):
+        tab = FakePage("about:blank", self.CHECK, results())
+        with patch.dict(os.environ, {"VOZ_CAPTCHA_SOLVER": "click"}), patch("voz_knowledge_mcp.live.AUTO_PASS_SECONDS", 0), patch.object(
+            BrowserSession, "_try_click_solve", return_value=True
+        ) as solve:
+            html = self.open([], new=tab, endpoint="http://127.0.0.1:9222")
+        solve.assert_called_once_with("http://127.0.0.1:9222", "https://voz.vn/t/a.1/")
+        self.assertEqual(page_state(html), "ready")
+        self.assertEqual(len(tab.visits), 2)  # Passing the check can land elsewhere, so the page is loaded again.
+
+    def test_slow_click_solver_leaves_the_full_manual_wait(self):
+        tab = FakePage("about:blank", self.CHECK)
+        polls = []
+
+        def user_passes_check(_milliseconds):
+            polls.append(1)
+            tab.htmls = [results()]
+
+        tab.wait_for_timeout = user_passes_check
+        with patch.dict(os.environ, {"VOZ_CAPTCHA_SOLVER": "click"}), patch("voz_knowledge_mcp.live.AUTO_PASS_SECONDS", 0), patch.object(
+            BrowserSession, "_try_click_solve", side_effect=lambda *_: time.sleep(0.6)
+        ):
+            html = self.open([], new=tab, wait=0.5, endpoint="http://127.0.0.1:9222")
+        self.assertEqual(page_state(html), "ready")
+        self.assertEqual(len(polls), 1)
+
+    def test_click_solver_is_cut_off_when_it_hangs(self):
+        cancelled = threading.Event()
+
+        async def hang(_endpoint, _url):
+            try:
+                await asyncio.sleep(30)
+            finally:
+                cancelled.set()
+
+        with patch("voz_knowledge_mcp.live._click_solve_async", hang), patch("voz_knowledge_mcp.live.CLICK_SOLVE_SECONDS", 0.1):
+            self.assertFalse(BrowserSession(self.crawler, 1)._try_click_solve("http://127.0.0.1:9222", "https://voz.vn/t/a.1/"))
+        self.assertTrue(cancelled.is_set())
+
+    def test_click_solver_stays_off_by_default(self):
+        tab = FakePage("about:blank", self.CHECK)
+        with patch.dict(os.environ, {}, clear=True), patch.object(BrowserSession, "_try_click_solve") as solve:
+            with self.assertRaises(VerificationNeeded):
+                self.open([], new=tab, wait=0, endpoint="http://127.0.0.1:9222")
+        solve.assert_not_called()
+
+    def test_click_solver_failure_falls_back_without_raising(self):
+        async def boom(_endpoint, _url):
+            raise RuntimeError("no checkbox")
+
+        with patch("voz_knowledge_mcp.live._click_solve_async", boom), self.assertLogs("voz_knowledge_mcp.live", "WARNING") as logs:
+            self.assertFalse(BrowserSession(self.crawler, 1)._try_click_solve("http://127.0.0.1:9222", "https://voz.vn/t/a.1/"))
+        self.assertIn("no checkbox", logs.output[0])
 
     def test_forum_error_page_is_not_an_empty_result(self):
         html = '<html id="XF" data-template="error"><div class="p-body-pageContent"><div class="blockMessage">Quá tải</div></div></html>'

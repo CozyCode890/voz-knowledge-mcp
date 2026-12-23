@@ -1,6 +1,8 @@
 """Live VOZ access: keyword search, active threads, and partial or chunked thread reading."""
 
+import asyncio
 import json
+import logging
 import os
 import re
 import threading
@@ -25,6 +27,8 @@ RESULT_CHARS = 36_000
 # Buy/sell boxes hold listings rather than opinions, so questions read them last.
 TRADE_BOX_IDS = {"68", "72", "76", "77", "78", "79", "80", "81", "82"}
 CHUNK_SECONDS = 40
+CLICK_SOLVE_SECONDS = 20
+AUTO_PASS_SECONDS = 5  # Cloudflare often lets the browser through by itself.
 THREAD_RE = re.compile(r"^(?:https?://(?:www\.)?voz\.vn)?/t/((?:[^/?#]+\.)?\d+)(?=[/?#]|$)")
 POST_RE = re.compile(r"/post-(\d+)")
 # Posts made only of these words are bumps or thanks. Short opinions such as "đừng mua" must survive.
@@ -153,6 +157,29 @@ def page_state(html: str) -> str:
     return "login" if template.startswith("login") else "error" if template == "error" else "ready"
 
 
+async def _click_solve_async(endpoint: str, url: str) -> bool:
+    """Click-solve VOZ's Cloudflare check on the already-open tab, via a second CDP connection.
+
+    playwright-captcha is async-only while BrowserSession drives sync Playwright, so this runs on its
+    own event loop in a worker thread (see BrowserSession._try_click_solve) and acts on the same tab
+    the sync session opened. Exiting async_playwright only disconnects this client; the browser stays up.
+    """
+    from playwright.async_api import async_playwright
+
+    from playwright_captcha import CaptchaType, ClickSolver, FrameworkType
+
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.connect_over_cdp(endpoint, timeout=10_000)
+        for page in (p for ctx in browser.contexts for p in ctx.pages if p.url == url):
+            if "_cf_chl_opt" in await page.content():
+                break
+        else:  # Never touch a tab that is not blocked.
+            return False
+        async with ClickSolver(framework=FrameworkType.PLAYWRIGHT, page=page, max_attempts=1, attempt_delay=1) as solver:
+            await solver.solve_captcha(captcha_container=page, captcha_type=CaptchaType.CLOUDFLARE_INTERSTITIAL)
+    return True
+
+
 def heat(row: Dict, now: datetime) -> float:
     """Rank by replies and views per hour of age, fading out threads that have gone quiet."""
 
@@ -199,7 +226,7 @@ class BrowserSession:
             with sync_playwright() as playwright:
                 browser = self._connect(playwright, endpoint, PlaywrightError)
                 context = browser.contexts[0] if browser.contexts else browser.new_context()
-                return self._open(context, url, PlaywrightError)
+                return self._open(context, url, PlaywrightError, endpoint)
         except PlaywrightError as exc:
             raise VerificationNeeded(f"Trình duyệt riêng gặp lỗi: {str(exc).splitlines()[0]}") from exc
 
@@ -213,7 +240,25 @@ class BrowserSession:
                     raise
                 time.sleep(0.5)
 
-    def _open(self, context, url: str, error_type) -> str:
+    def _captcha_mode(self) -> str:
+        return os.environ.get("VOZ_CAPTCHA_SOLVER", "").strip().lower()
+
+    def _try_click_solve(self, endpoint: str, url: str) -> bool:
+        """Best-effort one-shot click solve; failure just falls back to waiting for the user."""
+        outcome: Dict[str, object] = {}
+
+        def run():
+            try:
+                outcome["ok"] = asyncio.run(asyncio.wait_for(_click_solve_async(endpoint, url), CLICK_SOLVE_SECONDS))
+            except Exception as exc:  # Solver not installed, CDP refused, challenge unsolved: keep waiting.
+                logging.getLogger(__name__).warning("Click solver failed: %s: %s", type(exc).__name__, exc)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(timeout=CLICK_SOLVE_SECONDS + 10)  # Extra time to disconnect.
+        return not worker.is_alive() and bool(outcome.get("ok"))
+
+    def _open(self, context, url: str, error_type, endpoint: str = "") -> str:
         page = next((p for p in context.pages if p.url.startswith(f"{BASE_URL}/") and self._state(p, error_type) in ("challenge", "login")), None)
         page = page or context.new_page()
         state = "challenge"
@@ -221,14 +266,16 @@ class BrowserSession:
             page.goto(url, wait_until="domcontentloaded", timeout=self.crawler.timeout_seconds * 1000)
             deadline = time.monotonic() + self.wait_seconds
             asked = False
+            tried_solver = False
+            blocked_since = None
             while True:
-                state = self._state(page, error_type)
+                html = self._html(page, error_type)
+                state = page_state(html)
                 if state in ("ready", "error"):
                     if asked:  # Passing a check can land on another page, so load the requested one again.
                         page.goto(url, wait_until="domcontentloaded", timeout=self.crawler.timeout_seconds * 1000)
                         asked = False
                         continue
-                    html = page.content()
                     if state == "error":
                         message = _text(BeautifulSoup(html, "html.parser").select_one(".p-body-pageContent .blockMessage"))
                         raise VerificationNeeded(f"VOZ báo lỗi: {message or 'không rõ nguyên nhân'}")
@@ -236,6 +283,13 @@ class BrowserSession:
                 if not asked:
                     page.bring_to_front()
                     asked = True
+                if "_cf_chl_opt" in html and self._captcha_mode() == "click" and not tried_solver and endpoint:
+                    blocked_since = blocked_since or time.monotonic()
+                    if time.monotonic() - blocked_since >= min(AUTO_PASS_SECONDS, self.wait_seconds):
+                        tried_solver = True
+                        self._try_click_solve(endpoint, page.url)
+                        deadline = time.monotonic() + self.wait_seconds  # The user still gets the full wait.
+                        continue
                 if time.monotonic() >= deadline:
                     break
                 page.wait_for_timeout(1000)
@@ -246,10 +300,13 @@ class BrowserSession:
                 page.close()
 
     def _state(self, page, error_type) -> str:
+        return page_state(self._html(page, error_type))
+
+    def _html(self, page, error_type) -> str:
         try:
-            return page_state(page.content())
-        except error_type:  # The page is navigating.
-            return "challenge"
+            return page.content()
+        except error_type:  # The page is navigating; page_state counts an empty page as a challenge.
+            return ""
 
 
 class LiveVoz:
