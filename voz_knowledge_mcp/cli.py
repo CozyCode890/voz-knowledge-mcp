@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 from .crawler import VozCrawler
+from .live import LiveVoz
 from .storage import ArchiveStore
 
 
@@ -56,9 +57,46 @@ def main() -> None:
     digest.add_argument("--mode", default="auto", choices=["auto", "public", "browser"])
     digest.add_argument("--max-posts", type=int, default=200)
 
+    ask = sub.add_parser("ask", help="search VOZ live and read the best threads")
+    ask.add_argument("query")
+    ask.add_argument("--box")
+    ask.add_argument("--max-threads", type=int, default=3)
+
+    live = sub.add_parser("search", help="search VOZ live and list threads")
+    live.add_argument("query")
+    live.add_argument("--box")
+    live.add_argument("--sort", default="relevance", choices=["relevance", "date"])
+    live.add_argument("--newer-than-days", type=int)
+    live.add_argument("--title-only", action="store_true")
+    live.add_argument("--limit", type=int, default=10)
+
+    hot = sub.add_parser("hot", help="list the most active threads right now")
+    hot.add_argument("--box")
+    hot.add_argument("--topic")
+    hot.add_argument("--limit", type=int, default=10)
+
+    pages = sub.add_parser("read-pages", help="read a thread completely, one chunk at a time")
+    pages.add_argument("url")
+    pages.add_argument("--start-page", type=int, default=1)
+
     args = parser.parse_args()
     crawler = build_crawler(args)
-    if args.command == "read-thread":
+    if args.command == "ask":
+        result = LiveVoz(crawler).ask(args.query, box=args.box, max_threads=args.max_threads)
+    elif args.command == "search":
+        result = LiveVoz(crawler).search(
+            args.query,
+            box=args.box,
+            sort=args.sort,
+            newer_than_days=args.newer_than_days,
+            title_only=args.title_only,
+            limit=args.limit,
+        )
+    elif args.command == "hot":
+        result = LiveVoz(crawler).hot(box=args.box, topic=args.topic, limit=args.limit)
+    elif args.command == "read-pages":
+        result = LiveVoz(crawler).read_pages(args.url, start_page=args.start_page)
+    elif args.command == "read-thread":
         result = crawler.read_thread(args.url, mode=args.mode, max_pages=args.max_pages)
     elif args.command == "summarize-thread":
         result = crawler.summarize_thread(args.url, mode=args.mode)

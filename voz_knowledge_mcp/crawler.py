@@ -194,7 +194,11 @@ class VozCrawler:
         return pages
 
     def _browser_cdp_urls(self) -> List[str]:
-        return self.cdp_manager.cdp_urls(auto_launch=True)
+        configured = self.cdp_manager.cdp_urls(auto_launch=False)
+        if configured:
+            return configured
+        primary = self.cdp_manager.primary_url()  # Launch one browser, not every installed one.
+        return [primary] if primary else []
 
     def _fetch(self, session: requests.Session, url: str) -> str:
         headers = {

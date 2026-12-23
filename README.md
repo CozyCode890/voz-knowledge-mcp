@@ -1,11 +1,15 @@
 # VOZ Knowledge MCP
 
-Local MCP server for archiving, searching, and summarizing [VOZ](https://voz.vn/) forum threads. It stores thread content locally, cleans forum noise, preserves useful links, and builds full-thread packets for AI agents to synthesize practical knowledge notes.
+Local MCP server for searching, archiving, and summarizing [VOZ](https://voz.vn/) forum threads. Ask a question and it searches VOZ live; no thread URL is needed. It stores thread content locally, cleans forum noise, preserves useful links, and builds full-thread packets for AI agents to synthesize practical knowledge notes.
 
 Target forum: [https://voz.vn/](https://voz.vn/)
 
+This is a fork of [hbui290/voz-knowledge-mcp](https://github.com/hbui290/voz-knowledge-mcp) that adds live search, active threads, chunked reading of long threads, and Windows support.
+
 ## Features
 
+- Search VOZ live by keyword, read the most relevant threads, and return dated, linked posts for an AI agent to answer from.
+- List the threads being discussed most right now, by box or topic.
 - Crawl public VOZ threads and save posts/assets to SQLite.
 - Use logged-in Chromium-family browser fallback when public content is incomplete.
 - Search archived posts quickly, or group search results by topic.
@@ -21,6 +25,20 @@ Requires Python 3.10+.
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt
+```
+
+On Windows (PowerShell):
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+```
+
+Search VOZ live:
+
+```bash
+python -m voz_knowledge_mcp.cli ask "laptop pin"
+python -m voz_knowledge_mcp.cli hot
 ```
 
 Run a quick public crawl:
@@ -46,6 +64,7 @@ Example MCP config:
 command = "/path/to/voz-knowledge-mcp/.venv/bin/python"
 args = ["-m", "voz_knowledge_mcp.server"]
 cwd = "/path/to/voz-knowledge-mcp"
+tool_timeout_sec = 180  # Live search may wait 60 seconds for you to pass a VOZ check.
 ```
 
 Use the Python executable from your virtual environment when possible. If your MCP client launches commands through a shell, the same command is:
@@ -55,12 +74,35 @@ cd /path/to/voz-knowledge-mcp
 .venv/bin/python -m voz_knowledge_mcp.server
 ```
 
+Some clients, such as Claude Code, have no `cwd` setting. Pass absolute paths instead:
+
+```json
+{
+  "mcpServers": {
+    "voz_knowledge": {
+      "command": "C:/path/to/voz-knowledge-mcp/.venv/Scripts/python.exe",
+      "args": ["-m", "voz_knowledge_mcp.server"],
+      "env": {
+        "PYTHONPATH": "C:/path/to/voz-knowledge-mcp",
+        "VOZ_ARCHIVE_DIR": "C:/path/to/voz-knowledge-mcp/archive",
+        "VOZ_REPORTS_DIR": "C:/path/to/voz-knowledge-mcp/reports/voz"
+      }
+    }
+  }
+}
+```
+
 Companion Codex skill for agents: `skills/voz-knowledge/SKILL.md`.
 
 ## Tools
 
 | Tool | Use when |
 | --- | --- |
+| `ask_voz(query, urls=None, box=None, max_threads=3)` | Answer a question: search VOZ live and read the best threads. `urls` skips the search. |
+| `search_voz(query, box=None, sort="relevance", newer_than_days=None, title_only=False, limit=10)` | List matching threads with links and excerpts. |
+| `hot_threads(box=None, topic=None, limit=10)` | List the threads being discussed most right now. |
+| `read_voz_pages(url, start_page=1)` | Read a whole thread in chunks for in-depth research. |
+| `save_voz_report(title, markdown)` | Save a finished report under `reports/voz/`. |
 | `read_thread(url, mode="auto", max_pages=None)` | Archive a VOZ thread and return structured posts/assets. |
 | `summarize_thread(url, mode="auto")` | Create a readable Markdown summary under `reports/voz/summaries/`. |
 | `search_archive(query, limit=50)` | Do a quick keyword lookup in archived posts. |
@@ -81,6 +123,19 @@ python -m voz_knowledge_mcp.cli search-archive-grouped "affiliate"
 python -m voz_knowledge_mcp.cli build-thread-packet "https://voz.vn/t/example.123/"
 python -m voz_knowledge_mcp.cli topic-digest "https://voz.vn/t/example.123/" "facebook reels"
 ```
+
+## Live Search
+
+VOZ protects its search page with a Cloudflare check, so keyword search runs in a separate browser window with its own profile under `archive/browser-profiles/`. It never uses your everyday browser profile. The check often passes by itself. When it does not, or when VOZ asks for a login, finish it by hand in that window; this project does not solve or bypass it.
+
+If nobody finishes the check within 60 seconds (`VOZ_VERIFY_WAIT_SECONDS`), the tool returns `needs_web_search: true` with a query. The AI client then uses its own web search and passes the links back through `ask_voz(urls=[...])`. Results found that way may miss the newest posts.
+
+- `ask_voz` reads each thread's first page, the page of the best match, and the two newest pages. Without a `box`, it reads buy/sell boxes last.
+- VOZ search requires every keyword to match, so 2-4 keywords work best.
+- `hot_threads` ranks by replies and views per hour of age, and favors threads with recent posts. It reads public pages and needs no browser.
+- Threads that are read are archived, but every call fetches them again from VOZ.
+
+VOZ's `robots.txt` reserves its content against AI training and asks that it be used by reference. Keep use personal, quote briefly, and link to the source posts.
 
 ## Knowledge Workflow
 
@@ -110,11 +165,11 @@ The companion skill includes `references/insight-writing.md` for turning long VO
 
 Browser mode uses CDP, short for Chrome DevTools Protocol. CDP is a local control port exposed by Chromium-family browsers such as Brave, Chrome, Edge, Chromium, Arc, Vivaldi, Opera, and Coc Coc.
 
-Normal browser windows do not expose CDP. Browser mode first uses configured CDP endpoints, then automatically tries to launch installed Chromium-family browsers with local CDP ports. You can also run `setup_browser_cdp()` explicitly before crawling.
+Normal browser windows do not expose CDP. Browser mode uses configured CDP endpoints, or else launches the first installed Chromium-family browser with a local CDP port. You can also run `setup_browser_cdp()` explicitly before crawling.
 
 Use `127.0.0.1` endpoints only. Do not expose CDP to a public network, because anything that can reach that port can control that browser session.
 
-Automatic launch uses dedicated local browser profiles under `archive/browser-profiles/`. Log into VOZ once in the launched profile if browser fallback needs authenticated content.
+Automatic launch works on macOS and Windows, and uses dedicated local browser profiles under `archive/browser-profiles/`. Log into VOZ once in the launched profile if browser fallback needs authenticated content.
 
 Manual override example with Brave:
 
