@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 
 import requests
 
-from tests.support import SAMPLE_URL, CrawlerTestCase, sample_page, sample_post, voz_page
+from tests.support import SAMPLE_URL, SHORT_LINKS, CrawlerTestCase, sample_page, sample_post, voz_page
 from voz_knowledge_mcp.crawler import VozCrawlerError
 
 
@@ -54,6 +54,24 @@ class CrawlTest(CrawlerTestCase):
                 self.assertEqual(self.crawl(SAMPLE_URL + link)[:2], [SAMPLE_URL, f"{SAMPLE_URL}page-2"])
                 self.assertIsNone(self.store.get_thread(SAMPLE_URL + link))
 
+    def test_short_post_links_archive_the_whole_thread(self):
+        found = f'<link rel="canonical" href="{SAMPLE_URL}page-2">'
+        for link in SHORT_LINKS:
+            with self.subTest(link), patch.object(self.crawler, "_look_up", return_value=found) as look_up:
+                self.assertEqual(self.crawl(link), [SAMPLE_URL, f"{SAMPLE_URL}page-2"])
+                look_up.assert_called_once_with("https://voz.vn/p/25/")
+                self.assertEqual(self.store.count_posts(SAMPLE_URL), 2)
+
+    def test_short_post_links_that_lead_nowhere_say_so(self):
+        login, deleted = "<html>Đăng nhập</html>", requests.HTTPError("404")
+        for message, outcome in (("Could not find the thread.*Claude in Chrome", login), ("404", deleted)):
+            with (
+                self.subTest(message),
+                patch.object(self.crawler, "_fetch", side_effect=[outcome]),
+                self.assertRaisesRegex(VozCrawlerError, message),
+            ):
+                self.crawler.read_thread("https://voz.vn/p/25/")
+
     def test_waits_between_pages(self):
         self.crawler.delay_seconds = 0.7
         with patch("voz_knowledge_mcp.crawler.time.sleep") as sleep:
@@ -63,6 +81,9 @@ class CrawlTest(CrawlerTestCase):
     def test_other_sites_are_refused(self):
         with self.assertRaisesRegex(ValueError, "Not a VOZ thread"):
             self.crawl("http://127.0.0.1/t/a.1/")
+        for link in ("http://127.0.0.1/p/25/", "https://voz.vn.evil.com/goto/post?id=25", "https://voz.vn/p/25x/"):
+            with self.subTest(link), self.assertRaisesRegex(ValueError, "Not a VOZ thread"):
+                self.crawl(link)
 
 
 class PublicFetchTest(CrawlerTestCase):

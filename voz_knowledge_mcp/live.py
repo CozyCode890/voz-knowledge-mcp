@@ -15,7 +15,7 @@ from bs4 import BeautifulSoup, Tag
 
 from .crawler import NEEDS_BROWSER, VozCrawler, VozCrawlerError
 from .models import JsonDict, ListingRow, ParsedPost, PostView, SampledThread, SearchSort, ThreadPage
-from .parser import BASE_URL, SHORT_POST_RE, attribute, linked_place, thread_id, thread_url
+from .parser import BASE_URL, attribute, linked_place, thread_id, thread_url
 
 VIETNAM_TIME = timezone(timedelta(hours=7))
 # MCP clients cap tool results (Claude Code: 25k tokens), and Vietnamese runs at about 2 characters per token.
@@ -182,7 +182,7 @@ class LiveVoz:
         failed: list[dict[str, str]] = []
         for url in urls:
             try:
-                link = self._full_link(url)
+                link = self.crawler.full_link(url, self._get)
                 links.setdefault(thread_id(link), []).append(link)
             except (ValueError, VozCrawlerError, requests.RequestException) as exc:  # One bad link must not lose the others.
                 failed.append({"url": url, "error": str(exc)})
@@ -277,7 +277,7 @@ class LiveVoz:
     # -- full reading for research --------------------------------------------------------------
 
     def read_pages(self, url: str, start_page: int = 1) -> JsonDict:
-        url = thread_url(url)
+        url = thread_url(self.crawler.full_link(url, self._get))
         start_page = max(start_page, 1)
         started = time.monotonic()
         pages: list[ThreadPage] = []
@@ -397,20 +397,8 @@ class LiveVoz:
             raise VozCrawlerError(f"Post {post_id} is not in {url}")
         return page
 
-    def _full_link(self, url: str) -> str:
-        """Turn a short /p/N link into one that names its thread; other links only have to be VOZ thread links."""
-        url = (url or "").strip()
-        short = SHORT_POST_RE.match(url)
-        if not short:
-            thread_url(url)
-            return url
-        page = self._read_page(f"{BASE_URL}/p/{short.group(1)}/", url)
-        return f"{thread_url(page.canonical_url)}post-{short.group(1)}"
-
     def _archive(self, url: str, first: ThreadPage, pages: list[ThreadPage]) -> None:
-        self.crawler.store.save_thread_page(
-            ThreadPage(url=url, title=first.title, page_count=first.page_count, posts=self._unique_posts(pages)), "live"
-        )
+        self.crawler.store.save_thread_page(ThreadPage(url=url, title=first.title, page_count=first.page_count, posts=self._unique_posts(pages)), "live")
 
     def _unique_posts(self, pages: list[ThreadPage]) -> list[ParsedPost]:
         return list({post.post_id: post for page in pages for post in page.posts}.values())

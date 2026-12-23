@@ -1,6 +1,6 @@
 import json
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -9,7 +9,7 @@ import requests
 from .knowledge import build_packet
 from .knowledge import topic_digest as build_topic_digest
 from .models import AssetRow, CrawlFailure, CrawlResult, JsonDict, PostRow, ThreadPage
-from .parser import VozParser, thread_url
+from .parser import BASE_URL, SHORT_POST_RE, VozParser, thread_url
 from .storage import ArchiveStore
 
 # This server only reads what VOZ shows without a login.
@@ -47,14 +47,26 @@ class VozCrawler:
             directory.mkdir(parents=True, exist_ok=True)
 
     def read_thread(self, url: str, max_pages: int | None = None) -> CrawlResult:
-        url = thread_url(url)
         try:
+            url = thread_url(self.full_link(url, self._look_up))
             pages = self._crawl(url, max_pages)
         except requests.RequestException as exc:
             raise VozCrawlerError(str(exc)) from exc
         if not any(page.posts for page in pages):
             raise VozCrawlerError(f"No readable posts in {url}. {NEEDS_BROWSER}")
         return self._persist(url, pages)
+
+    def full_link(self, url: str, fetch: Callable[[str], str]) -> str:
+        """Turn a link that names only a post into one that names its thread too; other links only have to be VOZ thread links."""
+        url = (url or "").strip()
+        short = SHORT_POST_RE.match(url)
+        if not short:
+            thread_url(url)
+            return url
+        page = self.parser.parse_thread_page(fetch(f"{BASE_URL}/p/{short.group(1)}/"), url)
+        if not page.canonical_url:
+            raise VozCrawlerError(f"Could not find the thread {url} belongs to. {NEEDS_BROWSER}")
+        return f"{page.canonical_url}post-{short.group(1)}"
 
     def crawl_threads(self, urls: Iterable[str], max_pages: int | None = None) -> list[CrawlResult | CrawlFailure]:
         results: list[CrawlResult | CrawlFailure] = []
@@ -95,6 +107,11 @@ class VozCrawler:
         posts = self.store.get_thread_posts(result["thread_url"])
         assets = self.store.list_assets(result["thread_url"])
         return build_topic_digest(thread, posts, assets, topic=topic, max_posts=max_posts)
+
+    def _look_up(self, url: str) -> str:
+        html = self._fetch(requests.Session(), url)
+        time.sleep(self.delay_seconds)  # The thread itself is read next.
+        return html
 
     def _crawl(self, url: str, max_pages: int | None) -> list[ThreadPage]:
         session = requests.Session()

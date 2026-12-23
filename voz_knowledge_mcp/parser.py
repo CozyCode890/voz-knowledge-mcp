@@ -9,7 +9,8 @@ from .models import ParsedPost, ThreadPage
 TELEGRAM_RE = re.compile(r"\bt\(\.\)me/([A-Za-z0-9_]+)\b")
 BASE_URL = "https://voz.vn"
 THREAD_RE = re.compile(r"^(?:https?://(?:www\.)?voz\.vn)?/t/((?:[^/?#]+\.)?\d+)(?=[/?#]|$)")
-SHORT_POST_RE = re.compile(r"^(?:https?://(?:www\.)?voz\.vn)?/p/(\d+)(?=[/?#]|$)")  # Leads to a post without naming its thread.
+# Links that lead to a post without naming its thread.
+SHORT_POST_RE = re.compile(r"^(?:https?://(?:www\.)?voz\.vn)?/(?:p/|posts/|goto/post\?id=)(\d+)(?=[/?#&]|$)")
 
 
 def thread_url(url: str) -> str:

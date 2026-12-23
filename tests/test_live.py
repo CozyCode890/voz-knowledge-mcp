@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlparse
 
 import requests
 
-from tests.support import LiveTestCase, parse_post
+from tests.support import SHORT_LINKS, LiveTestCase, parse_post
 from voz_knowledge_mcp.crawler import VozCrawlerError
 from voz_knowledge_mcp.live import (
     RESULT_CHARS,
@@ -196,9 +196,13 @@ class AskTest(LiveTestCase):
 
     def test_short_post_links_lead_to_their_thread(self):
         # Web searches also return these.
-        pages = {"https://voz.vn/p/25/": 2, "https://voz.vn/t/a.1/": 1, "https://voz.vn/t/a.1/post-25": 2}
-        result = self.live({url: thread_page(n, 2) for url, n in pages.items()}).ask(urls=["https://voz.vn/p/25/"])
-        self.assertEqual((result["threads"][0]["url"], result["threads"][0]["pages_read"]), ("https://voz.vn/t/a.1/", [1, 2]))
+        pages = {"https://voz.vn/p/25/": 2, "https://voz.vn/t/a.1/": 1, "https://voz.vn/t/a.1/page-2": 2, "https://voz.vn/t/a.1/post-25": 2}
+        live = self.live({url: thread_page(n, 2) for url, n in pages.items()})
+        for link in SHORT_LINKS:
+            with self.subTest(link):
+                thread = live.ask(urls=[link])["threads"][0]
+                self.assertEqual((thread["url"], thread["pages_read"]), ("https://voz.vn/t/a.1/", [1, 2]))
+                self.assertEqual(live.read_pages(link), live.read_pages("https://voz.vn/t/a.1/"))
 
     def test_a_link_from_elsewhere_does_not_lose_the_others(self):
         result = self.live(lambda _url: thread_page(1, 1)).ask(urls=["https://example.com/", "https://voz.vn/t/a.1/"])

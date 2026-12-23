@@ -16,6 +16,8 @@ This is a fork of [hbui290/voz-knowledge-mcp](https://github.com/hbui290/voz-kno
 - Extract useful links while removing VOZ mechanics such as `goto/post?id=...`.
 - Keep human-readable reports and machine-readable crawl data in local ignored folders.
 
+Tools that take a thread link also take any VOZ post link (`/t/...post-N`, `/p/N`, `/posts/N`, `/goto/post?id=N`) and find its thread.
+
 ## Quick Start
 
 Requires Python 3.10+.

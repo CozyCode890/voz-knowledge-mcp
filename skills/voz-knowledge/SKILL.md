@@ -18,7 +18,7 @@ Use these MCP tools when available:
 - `hot_threads(box=None, topic=None, limit=10)`: what VOZ is discussing right now.
 - `read_voz_pages(url, start_page=1)`: read a whole thread in chunks; repeat with `next_page` until it is null.
 - `save_voz_report(title, markdown)`: store a finished research report under `reports/voz/`.
-- `read_thread(url, max_pages=None)`: archive a VOZ thread and return structured posts/assets.
+- `read_thread(url, max_pages=None)`: archive a VOZ thread and return structured posts/assets. Like every tool that takes a thread link, it also takes post links such as `/p/N`, `/posts/N` and `/goto/post?id=N`.
 - `summarize_thread(url)`: archive the thread and create a Markdown summary under `reports/voz/summaries/`.
 - `search_archive(query, limit=50)`: quick keyword lookup in archived posts; not enough for full-thread insight synthesis.
 - `search_archive_grouped(query, limit_per_group=5, max_matches=500)`: keyword lookup grouped by heuristic topic.

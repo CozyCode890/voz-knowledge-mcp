@@ -14,6 +14,8 @@ from voz_knowledge_mcp.storage import ArchiveStore
 
 FIXTURE = Path(__file__).parent / "fixtures" / "voz_thread_page.html"
 SAMPLE_URL = "https://voz.vn/t/sample.123/"
+# Every way VOZ links to post 25 without naming its thread.
+SHORT_LINKS = ("https://voz.vn/p/25/", "/p/25", "https://voz.vn/posts/25/", "https://voz.vn/goto/post?id=25", "/goto/post?id=25&x=1#post-25")
 
 
 def sample_post(post_id: str, body_text: str, username: str = "tester", links: list[str] | None = None, images: list[str] | None = None) -> ParsedPost:
