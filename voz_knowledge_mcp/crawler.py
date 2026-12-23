@@ -182,6 +182,7 @@ class VozCrawler:
                 pages.append(first_page)
                 self._write_raw(url, 1, first_html)
                 for page_number in range(2, page_total + 1):
+                    self.cdp_manager.touch(cdp_url)  # A long thread can take longer than the idle limit.
                     time.sleep(self.delay_seconds)
                     page_url = self._page_url(url, page_number)
                     page.goto(page_url, wait_until="domcontentloaded", timeout=self.timeout_seconds * 1000)

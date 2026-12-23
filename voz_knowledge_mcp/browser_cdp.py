@@ -1,12 +1,15 @@
+import json
 import os
 import platform
 import subprocess
+import sys
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-import requests
+from .idle_close import MARKER, active_browser, hidden_pid, send_command, take_lock
+from .window import OFFSCREEN, has_windows, hide_windows, show_windows
 
 
 @dataclass(frozen=True)
@@ -65,9 +68,26 @@ class BrowserCdpManager:
             return configured[0]
         if self._auto_launch_enabled():
             for spec in self.specs:
-                if self._is_installed(spec) and self._launch(spec):
+                if self._is_installed(spec) and self._launch(spec, hidden=self._hiding_enabled()):
                     return self._endpoint(spec)
         return None
+
+    def reveal(self, endpoint: str) -> None:
+        """Show the hidden browser because the user has something to do in it."""
+        profile = self._hidden_profile(endpoint)
+        if profile and (pid := hidden_pid(profile)):
+            show_windows(pid)
+
+    def conceal(self, endpoint: str) -> None:
+        profile = self._hidden_profile(endpoint)
+        if profile and (pid := hidden_pid(profile)):
+            hide_windows(pid)
+
+    def touch(self, endpoint: str) -> None:
+        """Note that the hidden browser is in use, so that it is not closed as idle."""
+        profile = self._hidden_profile(endpoint)
+        if profile:
+            os.utime(profile / MARKER)
 
     def setup(self) -> dict[str, object]:
         launched = []
@@ -100,18 +120,48 @@ class BrowserCdpManager:
         return (self.state_dir / "browser-profiles" / spec.name).resolve()
 
     def _active_url(self, spec: BrowserSpec) -> str | None:
-        """Return the endpoint of the browser that owns our dedicated profile, if it is running.
+        """Return the endpoint of the browser that owns our dedicated profile, if it is running."""
+        active = active_browser(self._profile_dir(spec))
+        return active[0] if active else None
 
-        Chromium records its port and a unique id in the profile. Matching the id guarantees that we
-        never attach to an unrelated browser that happens to listen on the same port.
+    def _hidden_profile(self, endpoint: str) -> Path | None:
+        """The profile of the browser we hid at this endpoint. Browsers the user set up themself have none."""
+        for spec in self.specs:
+            profile = self._profile_dir(spec)
+            if (profile / MARKER).exists() and self._active_url(spec) == endpoint:
+                return profile
+        return None
+
+    def _keep_hidden(self, profile: Path) -> None:
+        """Record this use of a browser we hid, and have it closed when idle.
+
+        This must not hide the windows: another server may be showing them for the user to pass a check.
         """
-        try:
-            port, ws_path = (self._profile_dir(spec) / "DevToolsActivePort").read_text(encoding="utf-8").split()[:2]
-            url = f"http://127.0.0.1:{int(port)}"
-            info = requests.get(f"{url}/json/version", timeout=2).json()
-            return url if info["webSocketDebuggerUrl"].endswith(ws_path) else None
-        except (OSError, ValueError, KeyError, requests.RequestException):
-            return None
+        pid = hidden_pid(profile)
+        if pid is None:
+            return
+        os.utime(profile / MARKER)
+        if not has_windows(pid):  # Just launched, or the user closed the window while it was shown.
+            self._open_hidden_window(profile, pid)
+        lock = take_lock(profile)
+        if lock:  # Nobody is watching this browser yet.
+            lock.close()
+            # Not DETACHED_PROCESS: a virtual environment's python.exe starts a second one, which would open a console.
+            subprocess.Popen(
+                [sys.executable, "-m", "voz_knowledge_mcp.idle_close", str(profile)],
+                cwd=Path(__file__).resolve().parent.parent,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+
+    def _hand_to_user(self, profile: Path) -> None:
+        """Show a browser we hid and stop managing it: from now on the user closes it."""
+        pid = hidden_pid(profile)
+        (profile / MARKER).unlink(missing_ok=True)
+        if pid is not None:
+            show_windows(pid)
 
     def _windows_exe(self, spec: BrowserSpec) -> Path | None:
         if not spec.win_exe_path:
@@ -122,9 +172,17 @@ class BrowserCdpManager:
                 return Path(root) / spec.win_exe_path
         return None
 
-    def _launch(self, spec: BrowserSpec) -> bool:
-        """Make sure the browser with our dedicated profile is running and reachable."""
+    def _launch(self, spec: BrowserSpec, hidden: bool = False) -> bool:
+        """Make sure the browser with our dedicated profile is running and reachable.
+
+        A browser that is already running with a visible window was opened for the user, so `hidden` leaves it alone.
+        """
+        profile = self._profile_dir(spec)
         if self._active_url(spec):
+            if hidden:
+                self._keep_hidden(profile)
+            else:
+                self._hand_to_user(profile)
             return True
         system = platform.system()
         flags = 0
@@ -135,7 +193,6 @@ class BrowserCdpManager:
             flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         else:
             return False
-        profile = self._profile_dir(spec)
         profile.mkdir(parents=True, exist_ok=True)
         # Port 0 lets Chromium pick a free port. It overwrites DevToolsActivePort on start; never delete that file,
         # because a running browser does not write it again.
@@ -145,20 +202,45 @@ class BrowserCdpManager:
             f"--user-data-dir={profile}",
             "--no-first-run",
             "--no-default-browser-check",
-            "about:blank",
         ]
+        startup = None
+        if hidden and sys.platform == "win32":
+            # A window that Chromium opens at start takes the keyboard, so _open_hidden_window opens it instead.
+            command += ["--no-startup-window", f"--window-position={OFFSCREEN},{OFFSCREEN}", "--disable-backgrounding-occluded-windows"]
+            startup = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE)
+        else:
+            command.append("about:blank")
         try:
-            subprocess.Popen(
-                command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags
+            process = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags, startupinfo=startup
             )
         except OSError:
             return False
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             if self._active_url(spec):
+                if hidden:
+                    self._start_hiding(profile, process)
                 return True
             time.sleep(0.3)
         return False
+
+    def _start_hiding(self, profile: Path, process: "subprocess.Popen[bytes]") -> None:
+        active = active_browser(profile)
+        if not active or process.poll() is not None:  # Another server started the browser first, and hides it.
+            return
+        (profile / MARKER).write_text(json.dumps({"id": active[1], "pid": process.pid}), encoding="utf-8")
+        self._keep_hidden(profile)
+
+    def _open_hidden_window(self, profile: Path, pid: int) -> None:
+        """Open an off-screen window in the background. Without one, the first tab would open a visible window."""
+        try:
+            send_command(profile, "Target.createTarget", {"url": "about:blank", "background": True})
+        except ImportError:  # Playwright is missing, which the caller reports.
+            return
+        deadline = time.monotonic() + 5
+        while not hide_windows(pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
 
     def _is_installed(self, spec: BrowserSpec) -> bool:
         if platform.system() == "Darwin":
@@ -169,6 +251,10 @@ class BrowserCdpManager:
 
     def _auto_launch_enabled(self) -> bool:
         return os.environ.get("VOZ_AUTO_LAUNCH_BROWSERS", "1").lower() not in {"0", "false", "no", "off"}
+
+    def _hiding_enabled(self) -> bool:
+        shown = os.environ.get("VOZ_SHOW_BROWSER", "0").lower() in {"1", "true", "yes", "on"}
+        return platform.system() == "Windows" and not shown
 
     def _split_env_urls(self, value: str | None) -> list[str]:
         if not value:

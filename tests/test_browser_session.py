@@ -92,6 +92,27 @@ class BrowserTabTest(CrawlerTestCase):
             self.open([tab], wait=0)
         self.assertFalse(tab.closed)
 
+    def test_window_is_shown_only_when_the_user_is_needed(self):
+        login = '<html id="XF" data-template="login"></html>'
+        cases: tuple[tuple[str, int, list[str], list[str]], ...] = (
+            ("passes by itself", 5, [self.CHECK, search_page()], []),
+            ("login", 5, [login, search_page()], ["reveal", "conceal"]),
+            ("nobody comes", 0, [self.CHECK], ["reveal", "conceal"]),
+        )
+        for name, seconds, htmls, expected in cases:
+            calls: list[str] = []
+            manager = self.crawler.cdp_manager
+            with (
+                self.subTest(name),
+                patch.object(manager, "reveal", side_effect=lambda _url, calls=calls: calls.append("reveal")),
+                patch.object(manager, "conceal", side_effect=lambda _url, calls=calls: calls.append("conceal")),
+            ):
+                try:
+                    self.open([], new=FakePage("about:blank", *htmls), wait=seconds)
+                except VerificationNeeded:
+                    self.assertEqual(name, "nobody comes")
+                self.assertEqual(calls, expected)
+
     def test_two_step_login_is_not_interrupted(self):
         code = '<html id="XF" data-template="login_two_step"></html>'
         tab = FakePage("about:blank", code, code, code, search_page())

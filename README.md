@@ -128,9 +128,11 @@ python -m voz_knowledge_mcp.cli topic-digest "https://voz.vn/t/example.123/" "fa
 
 VOZ protects its search page with a Cloudflare check, so keyword search runs in a separate browser window with its own profile under `archive/browser-profiles/`. It never uses your everyday browser profile. The check often passes by itself. When it does not, or when VOZ asks for a login, finish it by hand in that window.
 
+On Windows that window stays hidden, with no taskbar button. It appears only when VOZ needs you: at once for a login, or after 5 seconds for a check that has not passed by itself. It hides again when you finish or the wait runs out. The hidden browser closes after 10 minutes without use (`VOZ_BROWSER_IDLE_SECONDS`), and its saved login stays in the profile. Set `VOZ_SHOW_BROWSER=1` to always keep the window visible, for example while debugging. Windows opened by `setup_browser_cdp()` are always visible, and you close them yourself. On macOS, and for browsers you configure through the CDP variables, nothing is hidden or closed.
+
 Optionally, set `VOZ_CAPTCHA_SOLVER=click` to let [playwright-captcha](https://pypi.org/project/playwright-captcha/) try to click the checkbox on Cloudflare's full-page check once, for up to 20 seconds, before falling back to the full manual wait. It is off by default, never handles logins, and only acts when that check has not passed by itself after 5 seconds. Failures are logged as warnings. Click solving works best with stealth browsers (Patchright/Camoufox); with the stock Chromium CDP browser it may still fail, in which case the manual wait applies as before. Only enable it for VOZ access you are permitted to automate.
 
-If nobody finishes the check within 60 seconds (`VOZ_VERIFY_WAIT_SECONDS`), the tool returns `needs_web_search: true` with a query. The AI client then uses its own web search and passes the links back through `ask_voz(urls=[...])`. Results found that way may miss the newest posts.
+If nobody finishes the check within 60 seconds of the window appearing (`VOZ_VERIFY_WAIT_SECONDS`), the tool returns `needs_web_search: true` with a query. The AI client then uses its own web search and passes the links back through `ask_voz(urls=[...])`. Results found that way may miss the newest posts.
 
 - `ask_voz` reads each thread's first page, the page of the best match, and the two newest pages. Without a `box`, it reads buy/sell boxes last.
 - VOZ search requires every keyword to match, so 2-4 keywords work best.

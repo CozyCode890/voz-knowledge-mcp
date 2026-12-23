@@ -285,12 +285,13 @@ class BrowserSession:
         page = next((p for p in context.pages if p.url.startswith(f"{BASE_URL}/") and self._state(p, error_type) in ("challenge", "login")), None)
         page = page or context.new_page()
         state = "challenge"
+        shown = False
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=self.crawler.timeout_seconds * 1000)
             deadline = time.monotonic() + self.wait_seconds
             asked = False
             tried_solver = False
-            blocked_since = None
+            blocked_since = time.monotonic()
             while True:
                 html = self._html(page, error_type)
                 state = page_state(html)
@@ -306,19 +307,25 @@ class BrowserSession:
                 if not asked:
                     page.bring_to_front()
                     asked = True
-                if "_cf_chl_opt" in html and self._captcha_mode() == "click" and not tried_solver and endpoint:
-                    blocked_since = blocked_since or time.monotonic()
-                    if time.monotonic() - blocked_since >= min(AUTO_PASS_SECONDS, self.wait_seconds):
-                        tried_solver = True
-                        self._try_click_solve(endpoint, page.url)
-                        deadline = time.monotonic() + self.wait_seconds  # The user still gets the full wait.
-                        continue
+                    blocked_since = time.monotonic()
+                waited = time.monotonic() - blocked_since >= min(AUTO_PASS_SECONDS, self.wait_seconds)
+                if waited and "_cf_chl_opt" in html and self._captcha_mode() == "click" and not tried_solver and endpoint:
+                    tried_solver = True
+                    self._try_click_solve(endpoint, page.url)
+                    deadline = time.monotonic() + self.wait_seconds  # The user still gets the full wait.
+                    continue
+                if not shown and (waited or state == "login"):
+                    shown = True
+                    self.crawler.cdp_manager.reveal(endpoint)
+                    deadline = time.monotonic() + self.wait_seconds  # Counted from when the user can see the window.
                 if time.monotonic() >= deadline:
                     break
                 page.wait_for_timeout(1000)
             what = "đăng nhập" if state == "login" else "bấm xác minh"
             raise VerificationNeeded(f"VOZ đang chờ bạn {what} trong cửa sổ trình duyệt riêng (đã chờ {self.wait_seconds:.0f} giây).")
         finally:
+            if shown:
+                self.crawler.cdp_manager.conceal(endpoint)
             if state in ("ready", "error"):  # Otherwise leave the tab open so the user can finish the check later.
                 page.close()
 
