@@ -89,6 +89,17 @@ class PostViewTest(LiveTestCase):
         self.assertEqual(view["text"], "toàn văn bài báo Tiêu đề tin https://example.com/x")
         self.assertEqual(view["replying_to"], "câu hỏi")
 
+    def test_useful_links_are_kept_and_forum_links_are_not(self):
+        body = '<a href="https://github.com/a/b">tool</a> <a href="https://voz.vn/goto/post?id=9">↑</a> <a href="https://voz.vn/u/a.1/">@a</a>'
+        view = self.live()._post_view("https://voz.vn/t/a.1/", parse_post(body), 1000)
+        self.assertEqual(view.get("links"), ["https://github.com/a/b"])
+        self.assertNotIn("links", self.live()._post_view("https://voz.vn/t/a.1/", parse_post("không có link"), 1000))
+
+    def test_a_cut_list_of_links_says_so(self):
+        body = "".join(f'<a href="https://example.com/{n}">{n}</a> ' for n in range(25))
+        view = self.live()._post_view("https://voz.vn/t/a.1/", parse_post(body), 1000)
+        self.assertEqual((len(view["links"]), view["links_omitted"]), (10, 15))
+
     def test_short_opinions_survive_and_bumps_do_not(self):
         live = self.live()
         for text in ("Đừng mua, màn xấu", "Pin tụt nhanh lắm", "Hay bị nóng máy", "Ngon", "Không"):
@@ -280,16 +291,24 @@ class ReadPagesTest(LiveTestCase):
         self.assertEqual(len(set(seen)), 140)
 
     def test_a_long_opening_post_is_whole_when_the_page_has_room(self):
-        page = thread_page(1, 1).replace("có nội dung thật 1<", f"{'hướng dẫn ' * 900}<")
+        guide = "hướng dẫn " * 900 + "".join(f'<a href="https://example.com/{n}">{n}</a> ' for n in range(25))
+        page = thread_page(1, 1).replace("có nội dung thật 1<", f"{guide}<")
         opening = self.live(lambda _url: page).read_pages("https://voz.vn/t/a.1/")["posts"][0]
-        self.assertGreater(len(opening["text"]), 8900)
+        self.assertGreater(len(opening["text"]), 9000)
         self.assertNotIn("[…]", opening["text"])
+        self.assertEqual((len(opening["links"]), "links_omitted" in opening), (25, False))
 
     def test_long_posts_get_the_room_that_short_ones_leave(self):
         self.assertEqual(shared_limit([9000] + [40] * 19, 30_000), 9000)
         self.assertEqual(shared_limit([30_000, 5000] + [100] * 18, 33_000), 26_200)
         self.assertEqual(shared_limit([9000] * 20, 30_000), 1500)
         self.assertEqual(shared_limit([], 30_000), 0)
+
+    def test_a_page_full_of_links_still_fits(self):
+        links = "".join(f'<a href="https://example.com/{"x" * 60}/{n}">{n}</a> ' for n in range(40))
+        posts = self.live(lambda _url: thread_page(1, 1, text=links)).read_pages("https://voz.vn/t/a.1/")["posts"]
+        self.assertEqual({post["links_omitted"] for post in posts}, {30})
+        self.assertLessEqual(len(json.dumps(posts, ensure_ascii=False, indent=2)), RESULT_CHARS * 1.1)
 
     def test_start_past_the_end_stops(self):
         chunk = self.live(lambda url: thread_page(3, 3)).read_pages("https://voz.vn/t/a.1/", start_page=9)

@@ -147,11 +147,13 @@ class ListingRow(TypedDict):
     last_post_at: str
 
 
-class ReplyContext(TypedDict, total=False):
+class PostExtras(TypedDict, total=False):
     replying_to: str
+    links: list[str]
+    links_omitted: int
 
 
-class PostView(ReplyContext):
+class PostView(PostExtras):
     author: str
     posted_at: str
     link: str

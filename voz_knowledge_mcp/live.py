@@ -14,6 +14,7 @@ import requests
 from bs4 import BeautifulSoup, Tag
 
 from .crawler import NEEDS_BROWSER, VozCrawler, VozCrawlerError
+from .knowledge import is_noise_url
 from .models import JsonDict, ListingRow, ParsedPost, PostView, SampledThread, SearchSort, ThreadPage
 from .parser import BASE_URL, attribute, linked_place, thread_id, thread_url
 
@@ -21,12 +22,15 @@ VIETNAM_TIME = timezone(timedelta(hours=7))
 # MCP clients cap tool results (Claude Code: 25k tokens), and Vietnamese runs at about 2 characters per token.
 RESULT_CHARS = 36_000
 CHUNK_SECONDS = 40
+MAX_POST_LINKS = 10
+MAX_POST_LINKS_FULL = 60  # Reading a whole thread: guides list many links in one post.
 # Posts made only of these words are bumps or thanks. Short opinions such as "đừng mua" must survive.
 FILLER_RE = re.compile(
     r"(?:(?:cham|hong|book|bookmark|mark|danh dau|oanh dau|lot dep|up|upp|ke|theo doi|thanks|thank|tks|thks|cam on|bac|bro|thim|nhe|a|ah|\.|,|!)\s*)+"
 )
 ANSWER_FORMAT = (
-    "Answer in the user's language: a short conclusion first, then opinions for and opinions against, each with the "
+    "Unless a skill you are following sets its own format, answer in the user's language: a short conclusion first, "
+    "then opinions for and opinions against, each with the "
     "post date and its link. End with how many threads and posts were read and the source. Only state what the posts "
     "support; if they do not answer the question, say so."
 )
@@ -307,10 +311,14 @@ class LiveVoz:
             if number > total:  # VOZ serves the last page for numbers past the end.
                 break
             useful = [post for post in page.posts if not self._is_noise(post)]
-            # A single page always fits: the longest posts are cut only when the page would overflow the result.
-            overhead = sum(self._size(self._post_view(url, post, 0)) for post in useful)
+            # A single page always fits: links, then the longest posts, are cut only when the page would overflow the result.
+            max_links = MAX_POST_LINKS_FULL
+            overhead = sum(self._size(self._post_view(url, post, 0, max_links)) for post in useful)
+            if overhead > RESULT_CHARS // 2:
+                max_links = MAX_POST_LINKS
+                overhead = sum(self._size(self._post_view(url, post, 0, max_links)) for post in useful)
             limit = max(shared_limit([len(_post_text(post)) for post in useful], RESULT_CHARS - overhead), 300)
-            page_views = [self._post_view(url, post, limit) for post in useful]
+            page_views = [self._post_view(url, post, limit, max_links) for post in useful]
             size = sum(self._size(view) for view in page_views)
             if pages and used + size > RESULT_CHARS:
                 break
@@ -426,7 +434,7 @@ class LiveVoz:
     def _size(self, view: PostView) -> int:
         return len(json.dumps(view, ensure_ascii=False, indent=2))
 
-    def _post_view(self, url: str, post: ParsedPost, max_chars: int) -> PostView:
+    def _post_view(self, url: str, post: ParsedPost, max_chars: int, max_links: int = MAX_POST_LINKS) -> PostView:
         text = _post_text(post)
         view: PostView = {
             "author": post.username,
@@ -434,6 +442,11 @@ class LiveVoz:
             "link": f"{url}post-{post.post_id}",
             "text": text if len(text) <= max_chars else text[:max_chars] + " […]",
         }
+        links = [link for link in post.links if not is_noise_url(link)]
+        if links:
+            view["links"] = links[:max_links]
+        if len(links) > max_links:
+            view["links_omitted"] = len(links) - max_links
         if len(post.quotes) > len(post.embeds):
             reply = next((q for q in post.quotes if not any(e.startswith(q) for e in post.embeds)), "")
             if reply:

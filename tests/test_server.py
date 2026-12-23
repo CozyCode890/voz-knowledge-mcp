@@ -1,9 +1,12 @@
 import asyncio
 import json
+import re
 import unittest
 from typing import Any, get_args
 from unittest.mock import patch
 
+from mcp.client.client import Client
+from mcp.extensions.skills.client import SkillsClientExtension
 from mcp.server.mcpserver.exceptions import ToolError
 
 from tests.support import LiveTestCase, voz_page
@@ -14,7 +17,7 @@ from voz_knowledge_mcp.models import SearchSort
 THREAD = "https://voz.vn/t/a.1/"
 
 
-def call(name: str, **arguments: Any) -> Any:
+def call(name: str, /, **arguments: Any) -> Any:
     return asyncio.run(server.mcp.call_tool(name, arguments))
 
 
@@ -34,6 +37,7 @@ class ToolSchemaTest(unittest.TestCase):
         expected = {
             "ask_voz", "search_voz", "hot_threads", "read_voz_pages", "save_voz_report", "read_thread", "summarize_thread", "search_archive",
             "search_archive_grouped", "extract_links", "crawl_threads", "build_thread_packet", "topic_digest",
+            "read_skill",
         }  # fmt: skip
         self.assertEqual(set(self.tools), expected)
 
@@ -57,6 +61,48 @@ class ToolSchemaTest(unittest.TestCase):
     def test_results_are_not_sent_twice(self):
         # An output schema makes MCP send a structured copy next to the text, doubling the size.
         self.assertEqual([name for name, tool in self.tools.items() if tool.output_schema], [])
+
+
+class SkillTest(unittest.TestCase):
+    NAMES = ("diem-tin", "nghien-cuu-sau", "rut-kinh-nghiem", "tu-van-mua")
+
+    def test_a_client_can_list_and_read_every_skill(self):
+        async def fetch() -> dict[str, bytes]:
+            async with Client(server.mcp, extensions=[SkillsClientExtension()]) as client:
+                skills = client.extension(SkillsClientExtension)
+                # read_file also checks the size and SHA-256 digest that the server listed.
+                return {skill.name: (await skills.read_file(skill, skill.uri)).content for skill in (await skills.list_skills()).skills}
+
+        served = asyncio.run(fetch())
+        self.assertEqual(sorted(served), list(self.NAMES))
+        for name, content in served.items():
+            self.assertEqual(call("read_skill", name=name).content[0].text, content.decode("utf-8"))
+
+    def test_clients_without_skills_are_told_when_to_read_one(self):
+        tool = next(tool for tool in asyncio.run(server.mcp.list_tools()) if tool.name == "read_skill")
+        self.assertEqual(sorted(tool.input_schema["properties"]["name"]["enum"]), list(self.NAMES))
+        for name, description in server.SKILL_DESCRIPTIONS.items():
+            self.assertIn(f"- {name}: {description}", tool.description or "")
+            self.assertIn(name, server.mcp.instructions or "")
+
+    def test_unknown_skill_lists_the_valid_ones(self):
+        with self.assertRaisesRegex(ToolError, "tu-van-mua"):
+            call("read_skill", name="../README")
+
+    def test_skills_name_only_tools_and_fields_that_exist(self):
+        tools = asyncio.run(server.mcp.list_tools())
+        known = {tool.name for tool in tools} | {parameter for tool in tools for parameter in tool.input_schema["properties"]}
+        known |= {"next_step", "next_page", "pages_total", "report_path", "checked_at", "pages_read", "links_omitted"}  # Fields of tool results.
+        for name in self.NAMES:
+            text = str(server.SKILLS.files[f"{name}/SKILL.md"])
+            self.assertEqual(set(re.findall(r"`([a-z]+(?:_[a-z]+)+)\b", text)) - known, set(), name)
+
+    def test_skills_never_read_a_whole_thread_in_one_call(self):
+        # On a long thread these take minutes, and the client gives up with nothing to show.
+        for name in self.NAMES:
+            text = str(server.SKILLS.files[f"{name}/SKILL.md"])
+            for tool in ("topic_digest", "extract_links", "read_thread", "summarize_thread", "build_thread_packet", "crawl_threads"):
+                self.assertNotIn(f"`{tool}`", text, name)
 
 
 class ToolCallTest(LiveTestCase):
