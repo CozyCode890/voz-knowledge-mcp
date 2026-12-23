@@ -14,7 +14,7 @@ from .storage import ArchiveStore
 
 # This server only reads what VOZ shows without a login.
 NEEDS_BROWSER = (
-    "It may need a login. If you have the Claude in Chrome tools and Chrome is connected, read it there in a new tab (not in "
+    "It may need a login. Try Claude in Chrome, loading its tools first if they are deferred: if Chrome is connected, read it there in a new tab (not in "
     "the app's built-in browser, which VOZ blocks), answer from what you see without saving it, "
     "and close the tab. Otherwise tell the user it could not be read."
 )
