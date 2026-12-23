@@ -35,8 +35,12 @@ class ReadThreadTest(CrawlerTestCase):
 
 class CrawlTest(CrawlerTestCase):
     def crawl(self, url: str, max_pages: int | None = None) -> list[str]:
-        """Archive a two-page thread, and return the addresses fetched."""
-        with patch.object(self.crawler, "_fetch", side_effect=lambda _session, address: voz_page(address)) as fetched:
+        """Archive a two-page thread, and return the addresses fetched. VOZ also knows post 25, which is in that thread."""
+
+        def fetch(_session: object, address: str) -> str:
+            return f'<link rel="canonical" href="{SAMPLE_URL}page-2">' if address == "https://voz.vn/p/25/" else voz_page(address)
+
+        with patch.object(self.crawler, "_fetch", side_effect=fetch) as fetched:
             self.crawler.read_thread(url, max_pages=max_pages)
         return [call.args[1] for call in fetched.call_args_list]
 
@@ -55,12 +59,16 @@ class CrawlTest(CrawlerTestCase):
                 self.assertIsNone(self.store.get_thread(SAMPLE_URL + link))
 
     def test_short_post_links_archive_the_whole_thread(self):
-        found = f'<link rel="canonical" href="{SAMPLE_URL}page-2">'
         for link in SHORT_LINKS:
-            with self.subTest(link), patch.object(self.crawler, "_look_up", return_value=found) as look_up:
-                self.assertEqual(self.crawl(link), [SAMPLE_URL, f"{SAMPLE_URL}page-2"])
-                look_up.assert_called_once_with("https://voz.vn/p/25/")
+            with self.subTest(link):
+                self.assertEqual(self.crawl(link), ["https://voz.vn/p/25/", SAMPLE_URL, f"{SAMPLE_URL}page-2"])
                 self.assertEqual(self.store.count_posts(SAMPLE_URL), 2)
+
+    def test_short_post_links_still_name_their_post(self):
+        # ask_voz reads the page that post is on.
+        for link in SHORT_LINKS:
+            found = self.crawler.full_link(link, lambda _address: f'<link rel="canonical" href="{SAMPLE_URL}page-2">')
+            self.assertEqual(found, f"{SAMPLE_URL}post-25", link)
 
     def test_short_post_links_that_lead_nowhere_say_so(self):
         login, deleted = "<html>Đăng nhập</html>", requests.HTTPError("404")
@@ -76,7 +84,10 @@ class CrawlTest(CrawlerTestCase):
         self.crawler.delay_seconds = 0.7
         with patch("voz_knowledge_mcp.crawler.time.sleep") as sleep:
             self.crawl(SAMPLE_URL)
-        self.assertEqual([call.args for call in sleep.call_args_list], [(0.7,)])
+            self.assertEqual([call.args for call in sleep.call_args_list], [(0.7,)])
+            sleep.reset_mock()
+            self.crawl("https://voz.vn/p/25/")  # Finding the thread is one more request.
+            self.assertEqual([call.args for call in sleep.call_args_list], [(0.7,), (0.7,)])
 
     def test_other_sites_are_refused(self):
         with self.assertRaisesRegex(ValueError, "Not a VOZ thread"):
