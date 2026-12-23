@@ -109,9 +109,10 @@ class SearchTest(LiveTestCase):
     def test_search_explains_both_ways_and_asks_voz_nothing(self):
         for call in ("search", "ask"):
             result = getattr(self.live(), call)("pin laptop")
-            self.assertEqual((result["needs_search"], result["web_query"]), (True, "site:voz.vn/t pin laptop"))
+            self.assertEqual((result["needs_search"], result["fallback_web_query"]), (True, "site:voz.vn/t pin laptop"))
             self.assertNotIn("ok", result)  # Nothing was found or read yet.
-            for text in ("mcp__claude-in-chrome__", "search_url", "web_query", "newest posts may be missing", "ask_voz"):
+            chrome_first = ("mcp__claude-in-chrome__", "deferred", "tabs_context_mcp", "search_url", "only after step 1 failed")
+            for text in (*chrome_first, "Never open VOZ in the app's built-in browser", "fallback_web_query", "newest posts may be missing", "ask_voz"):
                 self.assertIn(text, result["next_step"])
         self.assertEqual(self.fetched, [])
 

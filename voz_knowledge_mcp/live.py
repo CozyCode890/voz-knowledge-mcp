@@ -33,11 +33,15 @@ ANSWER_FORMAT = (
 # VOZ refuses its search page to anything but a real browser, so the AI client searches and hands the links back.
 SEARCH_STEPS = (
     "This server cannot search VOZ itself, so find the threads with your own tools. "
-    "1) If you have the Claude in Chrome tools (their names start with mcp__claude-in-chrome__) and Chrome is connected, open "
-    "search_url in a new tab, collect the result links, and close that tab. If VOZ shows a verification check or a login "
-    "there, do not try to pass it: use step 2. "
-    "2) Otherwise do not ask the user to connect Chrome: search the web with web_query using your own web search tool, and "
-    "say in the answer that web search was used and that the newest posts may be missing. "
+    "1) Always try Claude in Chrome first: the extension in the user's own Chrome. Never open VOZ in the app's built-in browser "
+    "(tools named Claude_Browser, skill built-in-browser), because VOZ's Cloudflare check blocks it. "
+    "The Claude in Chrome tools (names start with mcp__claude-in-chrome__) are often deferred: listed "
+    "by name only, or found only through your tool search. Not loaded does not mean missing, so load them, then call "
+    "tabs_context_mcp to check that Chrome is connected. If it is, open search_url in a new tab, collect the result links, "
+    "and close that tab. If VOZ shows a verification check or a login there, do not try to pass it: use step 2. "
+    "2) Use web search only after step 1 failed: the tools do not exist even after a tool search, Chrome is not connected, "
+    "or VOZ blocked the page. Do not ask the user to connect Chrome. Search with fallback_web_query using your own web search "
+    "tool, and say in the answer that web search was used, why Chrome was not, and that the newest posts may be missing. "
     "Then call ask_voz with urls set to the best links, exactly as found: a /post-N or /page-N ending makes it read that "
     "page too. It reads 3 threads, or up to 6 with max_threads. Skip buy/sell listings unless the question is about prices. "
     "If nothing is found, retry with fewer or different keywords, because VOZ requires every one to match. "
@@ -137,7 +141,7 @@ class LiveVoz:
         newer_than_days: int | None = None,
         title_only: bool = False,
     ) -> JsonDict:
-        """Prepare the VOZ search page and a web query. The AI client runs one of them, as next_step explains."""
+        """Prepare the VOZ search page and a fallback web query for the AI client to run, as next_step explains."""
         query = (query or "").strip()
         if not query:
             raise ValueError("query is empty")
@@ -157,7 +161,7 @@ class LiveVoz:
                 result.update(chosen)
                 params.update({"c[nodes][0]": chosen["box_id"], "c[child_nodes]": 1})
         result["search_url"] = f"{BASE_URL}/search/search?{urlencode(params)}"
-        result["web_query"] = f"site:voz.vn/t {query}"
+        result["fallback_web_query"] = f"site:voz.vn/t {query}"
         if box or newer_than_days or title_only or sort != "relevance":
             notes.append(
                 "Only search_url applies box, sort, newer_than_days and title_only. After a web search, apply them yourself: "

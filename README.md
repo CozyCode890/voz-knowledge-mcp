@@ -127,8 +127,8 @@ python -m voz_knowledge_mcp.cli topic-digest "https://voz.vn/t/example.123/" "fa
 
 VOZ protects its search page with a Cloudflare check that refuses anything but a real browser, so this server does not search VOZ itself. `search_voz` returns a search link, a web query, and the steps for the AI client:
 
-1. With [Claude in Chrome](https://claude.com/chrome) connected, Claude opens the search link in a new tab of your own Chrome, collects the links, and closes the tab.
-2. Otherwise the client uses its own web search. Results found that way may miss the newest posts, and the answer says so.
+1. Claude tries [Claude in Chrome](https://claude.com/chrome) first. If it is connected, Claude opens the search link in a new tab of your own Chrome, collects the links, and closes the tab. The Claude app's built-in browser does not work here: the Cloudflare check blocks it.
+2. Only if that fails, the client uses its own web search. Results found that way may miss the newest posts, and the answer says so.
 
 Either way, the client passes the links to `ask_voz(urls=[...])`, which reads the threads directly.
 
