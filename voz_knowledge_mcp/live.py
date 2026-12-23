@@ -3,21 +3,26 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import threading
 import time
 import unicodedata
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, ClassVar, Protocol, TypedDict
 from urllib.parse import urlencode, urljoin
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
 from .crawler import VozCrawler, VozCrawlerError
-from .models import ParsedPost, ThreadPage
+from .models import JsonDict, ListingRow, ParsedPost, PostView, SampledThread, SearchSort, SearchThread, ThreadPage
+from .parser import attribute
 
+if TYPE_CHECKING:
+    from playwright.sync_api import Browser, BrowserContext, Page, Playwright
 
 BASE_URL = "https://voz.vn"
 VIETNAM_TIME = timezone(timedelta(hours=7))
@@ -37,7 +42,6 @@ FILLER_RE = re.compile(
 )
 # MCP servers run tools in parallel threads, but there is one browser window.
 _browser_lock = threading.Lock()
-_last_block: Tuple[float, str] = (0.0, "")
 ANSWER_FORMAT = (
     "Answer in the user's language: a short conclusion first, then opinions for and opinions against, each with the "
     "post date and its link. End with how many threads and posts were read and the source. Only state what the posts "
@@ -47,6 +51,22 @@ ANSWER_FORMAT = (
 
 class VerificationNeeded(RuntimeError):
     """VOZ search could not be opened without the user."""
+
+
+class PageSource(Protocol):
+    """Whatever can open a VOZ page that refuses plain requests: the browser window, or a stand-in in tests."""
+
+    def fetch(self, url: str) -> str: ...
+
+
+class Box(TypedDict):
+    box: str
+    box_id: str
+    box_url: str
+
+
+class ChosenBox(Box, total=False):
+    other_matching_boxes: list[Box]
 
 
 def thread_url(url: str) -> str:
@@ -74,23 +94,23 @@ def parse_count(value: str) -> int:
     return int(re.sub(r"\D", "", number) or 0)
 
 
-def _text(node) -> str:
+def _text(node: Tag | None) -> str:
     return re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip() if node else ""
 
 
-def _time(node) -> str:
-    return (node.get("datetime") or "") if node else ""
+def _time(node: Tag | None) -> str:
+    return attribute(node, "datetime")
 
 
-def parse_listing(html: str) -> List[Dict]:
+def parse_listing(html: str) -> list[ListingRow]:
     """Parse the thread rows of a box or of the 'new posts' page."""
-    rows = []
+    rows: list[ListingRow] = []
     for item in BeautifulSoup(html, "html.parser").select(".structItem--thread"):
         link = item.select_one(".structItem-title a[data-tp-primary]") or item.select_one(".structItem-title a[href*='/t/']")
         if not link:
             continue
         try:
-            url = thread_url(link["href"])
+            url = thread_url(attribute(link, "href"))
         except ValueError:
             continue
         box = item.select_one(".structItem-parts a[href^='/f/'], .structItem-parts a[href^='/s/']")
@@ -109,25 +129,26 @@ def parse_listing(html: str) -> List[Dict]:
     return rows
 
 
-def parse_search_results(html: str) -> List[Dict]:
+def parse_search_results(html: str) -> list[SearchThread]:
     """Parse search hits and group them by thread, keeping the order VOZ ranked them in."""
-    threads: Dict[str, Dict] = {}
+    threads: dict[str, SearchThread] = {}
     for row in BeautifulSoup(html, "html.parser").select(".contentRow"):
         link = row.select_one(".contentRow-title a[href]")
-        try:
-            url = thread_url(link["href"]) if link else ""
-        except ValueError:
+        if not link:
             continue
-        if not url:
+        href = attribute(link, "href")
+        try:
+            url = thread_url(href)
+        except ValueError:
             continue
         for label in link.select(".label, .label-append"):
             label.decompose()
         minor = _text(row.select_one(".contentRow-minor"))
         box = row.select_one(".contentRow-minor a[href^='/f/'], .contentRow-minor a[href^='/s/']")
-        box_id = re.search(r"(\d+)/?$", box["href"]) if box else None
+        box_id = re.search(r"(\d+)/?$", attribute(box, "href"))
         number = re.search(r"Bài viết\s*#([\d.,]+)", minor)
         replies = re.search(r"Trả lời:\s*([\d.,]+\s*[KM]?)", minor)
-        post_id = POST_RE.search(link["href"])
+        post_id = POST_RE.search(href)
         thread = threads.setdefault(
             url,
             {"title": _text(link), "url": url, "box": _text(box), "box_id": box_id.group(1) if box_id else "", "matches": []},
@@ -136,7 +157,7 @@ def parse_search_results(html: str) -> List[Dict]:
             thread["replies"] = parse_count(replies.group(1))
         thread["matches"].append(
             {
-                "link": urljoin(BASE_URL, link["href"]),
+                "link": urljoin(BASE_URL, href),
                 "post_id": post_id.group(1) if post_id else "",
                 "post_number": parse_count(number.group(1)) if number else 1,
                 "author": _text(row.select_one(".contentRow-minor .username")),
@@ -153,7 +174,7 @@ def page_state(html: str) -> str:
     if "_cf_chl_opt" in html or not root:
         return "challenge"
     # Login prompts, including two-step codes, replace the page's own template.
-    template = root.get("data-template") or ""
+    template = attribute(root, "data-template")
     return "login" if template.startswith("login") else "error" if template == "error" else "ready"
 
 
@@ -165,7 +186,6 @@ async def _click_solve_async(endpoint: str, url: str) -> bool:
     the sync session opened. Exiting async_playwright only disconnects this client; the browser stays up.
     """
     from playwright.async_api import async_playwright
-
     from playwright_captcha import CaptchaType, ClickSolver, FrameworkType
 
     async with async_playwright() as playwright:
@@ -180,7 +200,7 @@ async def _click_solve_async(endpoint: str, url: str) -> bool:
     return True
 
 
-def heat(row: Dict, now: datetime) -> float:
+def heat(row: ListingRow, now: datetime) -> float:
     """Rank by replies and views per hour of age, fading out threads that have gone quiet."""
 
     def hours_since(value: str) -> float:
@@ -190,27 +210,30 @@ def heat(row: Dict, now: datetime) -> float:
             return 24 * 365
 
     activity = row["replies"] + row["views"] / 100
-    return activity / (hours_since(row["started_at"]) + 2) ** 1.2 * 0.5 ** (hours_since(row["last_post_at"]) / 6)
+    age, quiet = hours_since(row["started_at"]), hours_since(row["last_post_at"])
+    return activity / math.pow(age + 2, 1.2) * math.pow(0.5, quiet / 6)
 
 
 class BrowserSession:
     """Opens VOZ pages in the dedicated browser window, waiting while the user passes a check there."""
 
-    def __init__(self, crawler: VozCrawler, wait_seconds: Optional[float] = None):
+    # When and why the user was last waited for in vain, shared by every session because the window is.
+    _last_block: ClassVar[tuple[float, str]] = (0.0, "")
+
+    def __init__(self, crawler: VozCrawler, wait_seconds: float | None = None) -> None:
         self.crawler = crawler
         self.wait_seconds = wait_seconds if wait_seconds is not None else float(os.environ.get("VOZ_VERIFY_WAIT_SECONDS", "60"))
 
     def fetch(self, url: str) -> str:
-        global _last_block
         requested = time.monotonic()
         with _browser_lock:
-            blocked_at, reason = _last_block
+            blocked_at, reason = BrowserSession._last_block
             if blocked_at > requested:  # The call ahead of this one just waited for the user in vain.
                 raise VerificationNeeded(reason)
             try:
                 return self._fetch(url)
             except VerificationNeeded as exc:
-                _last_block = (time.monotonic(), str(exc))
+                BrowserSession._last_block = (time.monotonic(), str(exc))
                 raise
 
     def _fetch(self, url: str) -> str:
@@ -230,7 +253,7 @@ class BrowserSession:
         except PlaywrightError as exc:
             raise VerificationNeeded(f"Trình duyệt riêng gặp lỗi: {str(exc).splitlines()[0]}") from exc
 
-    def _connect(self, playwright, endpoint: str, error_type):
+    def _connect(self, playwright: "Playwright", endpoint: str, error_type: type[Exception]) -> "Browser":
         deadline = time.monotonic() + 10
         while True:
             try:
@@ -245,20 +268,20 @@ class BrowserSession:
 
     def _try_click_solve(self, endpoint: str, url: str) -> bool:
         """Best-effort one-shot click solve; failure just falls back to waiting for the user."""
-        outcome: Dict[str, object] = {}
+        outcome: dict[str, bool] = {}
 
-        def run():
+        def run() -> None:
             try:
                 outcome["ok"] = asyncio.run(asyncio.wait_for(_click_solve_async(endpoint, url), CLICK_SOLVE_SECONDS))
-            except Exception as exc:  # Solver not installed, CDP refused, challenge unsolved: keep waiting.
+            except Exception as exc:  # noqa: BLE001 - Solver not installed, CDP refused, challenge unsolved: keep waiting.
                 logging.getLogger(__name__).warning("Click solver failed: %s: %s", type(exc).__name__, exc)
 
         worker = threading.Thread(target=run, daemon=True)
         worker.start()
         worker.join(timeout=CLICK_SOLVE_SECONDS + 10)  # Extra time to disconnect.
-        return not worker.is_alive() and bool(outcome.get("ok"))
+        return not worker.is_alive() and outcome.get("ok", False)
 
-    def _open(self, context, url: str, error_type, endpoint: str = "") -> str:
+    def _open(self, context: "BrowserContext", url: str, error_type: type[Exception], endpoint: str = "") -> str:
         page = next((p for p in context.pages if p.url.startswith(f"{BASE_URL}/") and self._state(p, error_type) in ("challenge", "login")), None)
         page = page or context.new_page()
         state = "challenge"
@@ -299,10 +322,10 @@ class BrowserSession:
             if state in ("ready", "error"):  # Otherwise leave the tab open so the user can finish the check later.
                 page.close()
 
-    def _state(self, page, error_type) -> str:
+    def _state(self, page: "Page", error_type: type[Exception]) -> str:
         return page_state(self._html(page, error_type))
 
-    def _html(self, page, error_type) -> str:
+    def _html(self, page: "Page", error_type: type[Exception]) -> str:
         try:
             return page.content()
         except error_type:  # The page is navigating; page_state counts an empty page as a challenge.
@@ -310,7 +333,7 @@ class BrowserSession:
 
 
 class LiveVoz:
-    def __init__(self, crawler: VozCrawler, browser: Optional[BrowserSession] = None):
+    def __init__(self, crawler: VozCrawler, browser: PageSource | None = None) -> None:
         self.crawler = crawler
         self.browser = browser or BrowserSession(crawler)
         self.http = requests.Session()
@@ -321,17 +344,17 @@ class LiveVoz:
     def search(
         self,
         query: str,
-        box: Optional[str] = None,
-        sort: str = "relevance",
-        newer_than_days: Optional[int] = None,
+        box: str | None = None,
+        sort: SearchSort = "relevance",
+        newer_than_days: int | None = None,
         title_only: bool = False,
         limit: int = 10,
-    ) -> Dict:
+    ) -> JsonDict:
         query = (query or "").strip()
         if not query:
             raise ValueError("query is empty")
-        params = {"keywords": query, "search_type": "post", "order": sort}
-        result: Dict = {"query": query, "searched_at": self._now().isoformat(timespec="seconds")}
+        params: dict[str, str | int] = {"keywords": query, "search_type": "post", "order": sort}
+        result: JsonDict = {"query": query, "searched_at": self._now().isoformat(timespec="seconds")}
         if newer_than_days:
             params["c[newer_than]"] = (self._now() - timedelta(days=newer_than_days)).date().isoformat()
         if title_only:
@@ -350,7 +373,7 @@ class LiveVoz:
             result["note"] = "No thread matches every keyword. Retry with fewer or different keywords before telling the user nothing exists."
         return result
 
-    def _web_fallback(self, query: str, reason: str) -> Dict:
+    def _web_fallback(self, query: str, reason: str) -> JsonDict:
         return {
             "ok": False,
             "needs_web_search": True,
@@ -365,11 +388,12 @@ class LiveVoz:
 
     # -- question answering ---------------------------------------------------------------------
 
-    def ask(self, query: str = "", urls: Optional[List[str]] = None, box: Optional[str] = None, max_threads: int = 3) -> Dict:
+    def ask(self, query: str = "", urls: list[str] | None = None, box: str | None = None, max_threads: int = 3) -> JsonDict:
         max_threads = min(max(max_threads, 1), 6)
         if urls:
-            targets = [{"url": url, "matches": []} for url in dict.fromkeys(thread_url(url) for url in urls)]
-            result: Dict = {"ok": True, "query": query, "source": "Đọc trực tiếp từ link VOZ được cung cấp"}
+            unique = dict.fromkeys(thread_url(url) for url in urls)
+            targets: list[SearchThread] = [{"title": "", "url": url, "box": "", "box_id": "", "matches": []} for url in unique]
+            result: JsonDict = {"ok": True, "query": query, "source": "Đọc trực tiếp từ link VOZ được cung cấp"}
         else:
             result = self.search(query, box=box, limit=50)
             if not result["ok"]:
@@ -378,7 +402,8 @@ class LiveVoz:
             if not box:
                 targets.sort(key=lambda thread: thread["box_id"] in TRADE_BOX_IDS)
         chosen, skipped = targets[:max_threads], targets[max_threads:]
-        threads, failed = [], []
+        threads: list[SampledThread] = []
+        failed: list[dict[str, str]] = []
         blocked = ""
         for target in chosen:
             if blocked:  # The user is away: do not wait again for every thread.
@@ -401,10 +426,10 @@ class LiveVoz:
         if failed:
             result["failed"] = failed
         if skipped:
-            result["other_threads"] = [{"title": t.get("title", ""), "url": t["url"]} for t in skipped[:10]]
+            result["other_threads"] = [{"title": t["title"], "url": t["url"]} for t in skipped[:10]]
         return result
 
-    def _sample_thread(self, target: Dict, budget: int) -> Dict:
+    def _sample_thread(self, target: SearchThread, budget: int) -> SampledThread:
         """Read the first page, the page of the best match, and the two newest pages."""
         url = target["url"]
         first = self._thread_page(url, 1)
@@ -423,7 +448,7 @@ class LiveVoz:
             range(len(useful)),
             key=lambda i: (useful[i] is not posts[0], useful[i].post_id not in matched, -i),
         )
-        kept: Dict[int, Dict] = {}
+        kept: dict[int, PostView] = {}
         used = 0
         for index in ranked:
             # The opening post may be a whole article; replies are shorter.
@@ -437,7 +462,7 @@ class LiveVoz:
             "title": first.title,
             "url": url,
             "pages_total": first.page_count,
-            "pages_read": [1] + numbers,
+            "pages_read": [1, *numbers],
             "posts_read": len(posts),
             "posts_omitted": len(useful) - len(kept),
             "filler_posts_skipped": len(posts) - len(useful),
@@ -446,12 +471,12 @@ class LiveVoz:
 
     # -- full reading for research --------------------------------------------------------------
 
-    def read_pages(self, url: str, start_page: int = 1) -> Dict:
+    def read_pages(self, url: str, start_page: int = 1) -> JsonDict:
         url = thread_url(url)
         start_page = max(start_page, 1)
         started = time.monotonic()
-        pages: List[ThreadPage] = []
-        views: List[Dict] = []
+        pages: list[ThreadPage] = []
+        views: list[PostView] = []
         used = filler = 0
         number, total = start_page, start_page
         while number <= total:
@@ -487,7 +512,7 @@ class LiveVoz:
             "posts": views,
         }
 
-    def save_report(self, title: str, markdown: str) -> Dict:
+    def save_report(self, title: str, markdown: str) -> JsonDict:
         if not (markdown or "").strip():
             raise ValueError("markdown is empty")
         slug = re.sub(r"[^a-z0-9]+", "-", plain(title)).strip("-")[:80] or "voz"
@@ -504,15 +529,15 @@ class LiveVoz:
 
     # -- active threads -------------------------------------------------------------------------
 
-    def hot(self, box: Optional[str] = None, topic: Optional[str] = None, limit: int = 10) -> Dict:
+    def hot(self, box: str | None = None, topic: str | None = None, limit: int = 10) -> JsonDict:
         now = self._now()
-        result: Dict = {"ok": True, "checked_at": now.isoformat(timespec="seconds")}
+        result: JsonDict = {"ok": True, "checked_at": now.isoformat(timespec="seconds")}
         base, pages = f"{BASE_URL}/whats-new/posts/", 6 if topic else 3
         if box:
             chosen = self._resolve_box(box)
             result.update(chosen)
             base = chosen["box_url"]
-        rows: Dict[str, Dict] = {}
+        rows: dict[str, ListingRow] = {}
         for number in range(1, pages + 1):
             try:
                 found = parse_listing(self._get(base if number == 1 else f"{base}page-{number}"))
@@ -559,12 +584,12 @@ class LiveVoz:
             raise VozCrawlerError(f"No readable posts on page {number} of {url}")
         return page
 
-    def _archive(self, url: str, first: ThreadPage, pages: List[ThreadPage]) -> None:
+    def _archive(self, url: str, first: ThreadPage, pages: list[ThreadPage]) -> None:
         self.crawler.store.save_thread_page(
             ThreadPage(url=url, title=first.title, page_count=first.page_count, posts=self._unique_posts(pages)), "live"
         )
 
-    def _unique_posts(self, pages: List[ThreadPage]) -> List[ParsedPost]:
+    def _unique_posts(self, pages: list[ThreadPage]) -> list[ParsedPost]:
         return list({post.post_id: post for page in pages for post in page.posts}.values())
 
     def _is_noise(self, post: ParsedPost) -> bool:
@@ -572,12 +597,12 @@ class LiveVoz:
             return False
         return not post.body_text or bool(FILLER_RE.fullmatch(plain(post.body_text)))
 
-    def _size(self, view: Dict) -> int:
+    def _size(self, view: PostView) -> int:
         return len(json.dumps(view, ensure_ascii=False, indent=2))
 
-    def _post_view(self, url: str, post: ParsedPost, max_chars: int) -> Dict:
+    def _post_view(self, url: str, post: ParsedPost, max_chars: int) -> PostView:
         text = " ".join([post.body_text, *post.embeds]).strip()
-        view = {
+        view: PostView = {
             "author": post.username,
             "posted_at": post.timestamp,
             "link": f"{url}post-{post.post_id}",
@@ -589,15 +614,16 @@ class LiveVoz:
                 view["replying_to"] = reply[:160]
         return view
 
-    def _resolve_box(self, name: str) -> Dict:
+    def _resolve_box(self, name: str) -> ChosenBox:
         """Find a box by name (accents optional), id, or URL from the forum's home page."""
-        boxes: List[Tuple[str, str, str]] = []
+        boxes: list[tuple[str, str, str]] = []
         for link in BeautifulSoup(self._get(f"{BASE_URL}/"), "html.parser").select(".node-title a[href]"):
-            match = re.search(r"^/[fs]/[^/]*?\.?(\d+)/", link["href"])
+            href = attribute(link, "href")
+            match = re.search(r"^/[fs]/[^/]*?\.?(\d+)/", href)
             if match:
-                boxes.append((_text(link), match.group(1), urljoin(BASE_URL, link["href"])))
+                boxes.append((_text(link), match.group(1), urljoin(BASE_URL, href)))
         wanted = plain(name)
-        tests: List[Callable[[Tuple[str, str, str]], bool]] = [
+        tests: list[Callable[[tuple[str, str, str]], bool]] = [
             lambda b: wanted == b[1] or name.strip().rstrip("/") == b[2].rstrip("/"),
             lambda b: plain(b[0]) == wanted,
             lambda b: wanted in plain(b[0]),
@@ -605,7 +631,7 @@ class LiveVoz:
         for test in tests:
             found = [b for b in boxes if test(b)]
             if found:
-                result = {"box": found[0][0], "box_id": found[0][1], "box_url": found[0][2]}
+                result: ChosenBox = {"box": found[0][0], "box_id": found[0][1], "box_url": found[0][2]}
                 if len(found) > 1:
                     result["other_matching_boxes"] = [{"box": b[0], "box_id": b[1], "box_url": b[2]} for b in found[1:]]
                 return result

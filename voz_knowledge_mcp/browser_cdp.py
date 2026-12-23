@@ -2,9 +2,9 @@ import os
 import platform
 import subprocess
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
 
 import requests
 
@@ -35,12 +35,12 @@ DEFAULT_BROWSER_SPECS = [
 
 
 class BrowserCdpManager:
-    def __init__(self, state_dir: Path, specs: Optional[List[BrowserSpec]] = None):
+    def __init__(self, state_dir: Path, specs: list[BrowserSpec] | None = None) -> None:
         self.state_dir = Path(state_dir)
         self.specs = specs or DEFAULT_BROWSER_SPECS
         self._keep_localhost_off_proxy()
 
-    def cdp_urls(self, auto_launch: bool = True) -> List[str]:
+    def cdp_urls(self, auto_launch: bool = True) -> list[str]:
         ordered = []
         ordered.extend(self._split_env_urls(os.environ.get("VOZ_BROWSER_CDP_URLS")))
         for spec in self.specs:
@@ -58,7 +58,7 @@ class BrowserCdpManager:
                     time.sleep(float(os.environ.get("VOZ_BROWSER_CDP_LAUNCH_WAIT", "1.0")))
         return self._dedupe(ordered)
 
-    def primary_url(self) -> Optional[str]:
+    def primary_url(self) -> str | None:
         """One endpoint for live search: the first configured one, else the first browser that launches."""
         configured = self.cdp_urls(auto_launch=False)
         if configured:
@@ -69,7 +69,7 @@ class BrowserCdpManager:
                     return self._endpoint(spec)
         return None
 
-    def setup(self) -> Dict[str, object]:
+    def setup(self) -> dict[str, object]:
         launched = []
         skipped = []
         for spec in self.specs:
@@ -99,7 +99,7 @@ class BrowserCdpManager:
         # Chromium needs an absolute path, otherwise it resolves against its own directory.
         return (self.state_dir / "browser-profiles" / spec.name).resolve()
 
-    def _active_url(self, spec: BrowserSpec) -> Optional[str]:
+    def _active_url(self, spec: BrowserSpec) -> str | None:
         """Return the endpoint of the browser that owns our dedicated profile, if it is running.
 
         Chromium records its port and a unique id in the profile. Matching the id guarantees that we
@@ -113,7 +113,7 @@ class BrowserCdpManager:
         except (OSError, ValueError, KeyError, requests.RequestException):
             return None
 
-    def _windows_exe(self, spec: BrowserSpec) -> Optional[Path]:
+    def _windows_exe(self, spec: BrowserSpec) -> Path | None:
         if not spec.win_exe_path:
             return None
         for variable in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
@@ -170,12 +170,12 @@ class BrowserCdpManager:
     def _auto_launch_enabled(self) -> bool:
         return os.environ.get("VOZ_AUTO_LAUNCH_BROWSERS", "1").lower() not in {"0", "false", "no", "off"}
 
-    def _split_env_urls(self, value: Optional[str]) -> List[str]:
+    def _split_env_urls(self, value: str | None) -> list[str]:
         if not value:
             return []
         return [part.strip() for part in value.replace("\n", ",").split(",") if part.strip()]
 
-    def _dedupe(self, values: Iterable[str]) -> List[str]:
+    def _dedupe(self, values: Iterable[str]) -> list[str]:
         seen = set()
         result = []
         for value in values:

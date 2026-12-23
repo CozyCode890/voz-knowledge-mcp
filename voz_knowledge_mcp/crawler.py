@@ -1,17 +1,21 @@
 import json
-import os
 import time
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import TYPE_CHECKING
 from urllib.parse import urljoin
 
 import requests
 
 from .browser_cdp import BrowserCdpManager
-from .knowledge import build_packet, topic_digest as build_topic_digest
-from .models import ThreadPage
+from .knowledge import build_packet
+from .knowledge import topic_digest as build_topic_digest
+from .models import AssetRow, CrawlFailure, CrawlMode, CrawlResult, JsonDict, PostRow, SourceMode, ThreadPage
 from .parser import VozParser
 from .storage import ArchiveStore
+
+if TYPE_CHECKING:
+    from playwright.sync_api import Playwright
 
 
 class VozCrawlerError(RuntimeError):
@@ -23,10 +27,10 @@ class VozCrawler:
         self,
         store: ArchiveStore,
         archive_dir: Path,
-        reports_dir: Optional[Path] = None,
+        reports_dir: Path | None = None,
         delay_seconds: float = 0.7,
         timeout_seconds: int = 20,
-    ):
+    ) -> None:
         self.store = store
         self.archive_dir = Path(archive_dir)
         self.reports_dir = Path(reports_dir) if reports_dir else self.archive_dir.parent / "reports" / "voz"
@@ -41,32 +45,29 @@ class VozCrawler:
         for directory in (self.raw_dir, self.exports_dir, self.packets_dir, self.summaries_dir):
             directory.mkdir(parents=True, exist_ok=True)
 
-    def read_thread(self, url: str, mode: str = "auto", max_pages: Optional[int] = None) -> Dict:
+    def read_thread(self, url: str, mode: CrawlMode = "auto", max_pages: int | None = None) -> CrawlResult:
         if mode == "auto":
             return self._read_thread_auto(url, max_pages=max_pages)
 
-        modes = self._resolve_modes(mode)
-        last_error = None
-        for candidate in modes:
-            try:
-                pages = self._crawl_with_mode(url, candidate, max_pages)
-                if self._looks_complete(pages):
-                    return self._persist(url, pages, candidate)
-                last_error = VozCrawlerError(f"{candidate} mode returned no posts")
-            except Exception as exc:  # Keep fallback modes available.
-                last_error = exc
-        raise VozCrawlerError(str(last_error) if last_error else "Unable to crawl thread")
+        try:
+            pages = self._crawl_with_mode(url, mode, max_pages)
+            if self._looks_complete(pages):
+                return self._persist(url, pages, mode)
+        except Exception as exc:
+            raise VozCrawlerError(str(exc)) from exc
+        raise VozCrawlerError(f"{mode} mode returned no posts")
 
-    def _read_thread_auto(self, url: str, max_pages: Optional[int]) -> Dict:
-        public_result = None
-        public_error = None
+    def _read_thread_auto(self, url: str, max_pages: int | None) -> CrawlResult:
+        public_result: CrawlResult | None = None
+        public_error: Exception | None = None
+        browser_error: Exception
         try:
             public_pages = self._crawl_with_mode(url, "public", max_pages)
             if self._looks_complete(public_pages):
                 public_result = self._persist(url, public_pages, "public")
             else:
                 public_error = VozCrawlerError("public mode returned no posts")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - the browser may still work.
             public_error = exc
 
         try:
@@ -77,29 +78,29 @@ class VozCrawler:
                     result["public_fallback_error"] = str(public_error)
                 return result
             browser_error = VozCrawlerError("browser mode returned no posts")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - reported below.
             browser_error = exc
 
         if public_result:
             public_result["browser_fallback_error"] = str(browser_error)
             return public_result
-        raise VozCrawlerError(str(browser_error or public_error or "Unable to crawl thread"))
+        raise VozCrawlerError(str(browser_error))
 
-    def crawl_threads(self, urls: Iterable[str], mode: str = "auto", max_pages: Optional[int] = None) -> List[Dict]:
-        results = []
+    def crawl_threads(self, urls: Iterable[str], mode: CrawlMode = "auto", max_pages: int | None = None) -> list[CrawlResult | CrawlFailure]:
+        results: list[CrawlResult | CrawlFailure] = []
         for url in urls:
             try:
                 results.append(self.read_thread(url, mode=mode, max_pages=max_pages))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - one bad thread must not lose the others.
                 results.append({"url": url, "ok": False, "error": str(exc)})
         return results
 
-    def extract_links(self, url: str, mode: str = "auto") -> Dict:
+    def extract_links(self, url: str, mode: CrawlMode = "auto") -> JsonDict:
         result = self.read_thread(url, mode=mode)
         assets = self.store.list_assets(result["thread_url"])
         return {"thread_url": result["thread_url"], "assets": assets}
 
-    def summarize_thread(self, url: str, mode: str = "auto") -> Dict:
+    def summarize_thread(self, url: str, mode: CrawlMode = "auto") -> JsonDict:
         result = self.read_thread(url, mode=mode)
         posts = self.store.get_thread_posts(result["thread_url"])
         summary = self._build_summary(result["title"], result["thread_url"], posts, self.store.list_assets(result["thread_url"]))
@@ -108,7 +109,7 @@ class VozCrawler:
         path.write_text(summary, encoding="utf-8")
         return {"thread_url": result["thread_url"], "summary_markdown": summary, "report_path": str(path)}
 
-    def build_thread_packet(self, url: str, mode: str = "auto", max_posts: Optional[int] = None) -> Dict:
+    def build_thread_packet(self, url: str, mode: CrawlMode = "auto", max_posts: int | None = None) -> JsonDict:
         result = self.read_thread(url, mode=mode)
         thread = self.store.get_thread(result["thread_url"]) or {"url": result["thread_url"], "title": result.get("title", "")}
         posts = self.store.get_thread_posts(result["thread_url"])
@@ -118,21 +119,21 @@ class VozCrawler:
         packet_path.write_text(json.dumps(packet, ensure_ascii=False, indent=2), encoding="utf-8")
         return self._packet_response(packet, packet_path, max_posts=max_posts)
 
-    def topic_digest(self, url: str, topic: str, mode: str = "auto", max_posts: int = 200) -> Dict:
+    def topic_digest(self, url: str, topic: str, mode: CrawlMode = "auto", max_posts: int = 200) -> JsonDict:
         result = self.read_thread(url, mode=mode)
         thread = self.store.get_thread(result["thread_url"]) or {"url": result["thread_url"], "title": result.get("title", "")}
         posts = self.store.get_thread_posts(result["thread_url"])
         assets = self.store.list_assets(result["thread_url"])
         return build_topic_digest(thread, posts, assets, topic=topic, max_posts=max_posts)
 
-    def _crawl_with_mode(self, url: str, mode: str, max_pages: Optional[int]) -> List[ThreadPage]:
+    def _crawl_with_mode(self, url: str, mode: SourceMode, max_pages: int | None) -> list[ThreadPage]:
         if mode == "public":
             return self._crawl_public(url, max_pages=max_pages, session=requests.Session())
         if mode == "browser":
             return self._crawl_browser(url, max_pages=max_pages)
         raise ValueError(f"Unknown crawl mode: {mode}")
 
-    def _crawl_public(self, url: str, max_pages: Optional[int], session: requests.Session) -> List[ThreadPage]:
+    def _crawl_public(self, url: str, max_pages: int | None, session: requests.Session) -> list[ThreadPage]:
         first_html = self._fetch(session, url)
         first_page = self.parser.parse_thread_page(first_html, url)
         page_total = min(first_page.page_count, max_pages or first_page.page_count)
@@ -146,7 +147,7 @@ class VozCrawler:
             pages.append(self.parser.parse_thread_page(html, page_url))
         return pages
 
-    def _crawl_browser(self, url: str, max_pages: Optional[int]) -> List[ThreadPage]:
+    def _crawl_browser(self, url: str, max_pages: int | None) -> list[ThreadPage]:
         cdp_urls = self._browser_cdp_urls()
         if not cdp_urls:
             raise VozCrawlerError("Set VOZ_BROWSER_CDP_URLS or a browser-specific CDP URL")
@@ -155,7 +156,7 @@ class VozCrawler:
         except ImportError as exc:
             raise VozCrawlerError("Install playwright and browser support for browser fallback") from exc
 
-        last_error = None
+        last_error: Exception | None = None
         with sync_playwright() as p:
             for cdp_url in cdp_urls:
                 try:
@@ -163,12 +164,12 @@ class VozCrawler:
                     if self._looks_complete(pages):
                         return pages
                     last_error = VozCrawlerError(f"{cdp_url} returned no posts")
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - try the next browser.
                     last_error = exc
         raise VozCrawlerError(str(last_error) if last_error else "No browser CDP endpoint worked")
 
-    def _crawl_browser_url(self, playwright, cdp_url: str, url: str, max_pages: Optional[int]) -> List[ThreadPage]:
-        pages: List[ThreadPage] = []
+    def _crawl_browser_url(self, playwright: "Playwright", cdp_url: str, url: str, max_pages: int | None) -> list[ThreadPage]:
+        pages: list[ThreadPage] = []
         browser = playwright.chromium.connect_over_cdp(cdp_url)
         try:
             context = browser.contexts[0] if browser.contexts else browser.new_context()
@@ -193,7 +194,7 @@ class VozCrawler:
             browser.close()
         return pages
 
-    def _browser_cdp_urls(self) -> List[str]:
+    def _browser_cdp_urls(self) -> list[str]:
         configured = self.cdp_manager.cdp_urls(auto_launch=False)
         if configured:
             return configured
@@ -211,7 +212,7 @@ class VozCrawler:
         response.raise_for_status()
         return response.text
 
-    def _persist(self, original_url: str, pages: List[ThreadPage], mode: str) -> Dict:
+    def _persist(self, original_url: str, pages: list[ThreadPage], mode: SourceMode) -> CrawlResult:
         thread_url = original_url
         title = pages[0].title
         total_posts = 0
@@ -220,7 +221,7 @@ class VozCrawler:
             total_posts += self.store.save_thread_page(canonical_page, mode)["posts_saved"]
         archived_posts = self.store.get_thread_posts(thread_url)
         archived_assets = self.store.list_assets(thread_url)
-        payload = {
+        payload: CrawlResult = {
             "ok": True,
             "thread_url": thread_url,
             "title": title,
@@ -235,7 +236,7 @@ class VozCrawler:
         payload["json_path"] = str(json_path)
         return payload
 
-    def _build_summary(self, title: str, thread_url: str, posts: List[Dict[str, str]], assets: List[Dict[str, str]]) -> str:
+    def _build_summary(self, title: str, thread_url: str, posts: list[PostRow], assets: list[AssetRow]) -> str:
         excerpts = [post["body_text"] for post in posts if post["body_text"]]
         top_posts = excerpts[:8]
         links = [asset["url"] for asset in assets if asset["asset_type"] == "link"][:30]
@@ -250,10 +251,11 @@ class VozCrawler:
             lines.extend(f"- {link}" for link in links)
         else:
             lines.append("- No links found.")
-        lines.extend(["", "## Checklist for manual review", "- Verify claims and external links.", "- Revisit image-only posts with OCR if needed.", "- Mark high-signal posts for deeper synthesis."])
+        lines.extend(["", "## Checklist for manual review", "- Verify claims and external links."])
+        lines.extend(["- Revisit image-only posts with OCR if needed.", "- Mark high-signal posts for deeper synthesis."])
         return "\n".join(lines) + "\n"
 
-    def _packet_response(self, packet: Dict, packet_path: Path, max_posts: Optional[int]) -> Dict:
+    def _packet_response(self, packet: JsonDict, packet_path: Path, max_posts: int | None) -> JsonDict:
         response = {key: value for key, value in packet.items() if key not in {"posts", "removed_noise", "removed_links"}}
         if max_posts is not None:
             response["posts"] = packet["posts"][:max_posts]
@@ -262,13 +264,8 @@ class VozCrawler:
         response["full_packet_written"] = True
         return response
 
-    def _looks_complete(self, pages: List[ThreadPage]) -> bool:
+    def _looks_complete(self, pages: list[ThreadPage]) -> bool:
         return bool(pages and any(page.posts for page in pages))
-
-    def _resolve_modes(self, mode: str) -> List[str]:
-        if mode == "auto":
-            return ["public", "browser"]
-        return [mode]
 
     def _page_url(self, url: str, page_number: int) -> str:
         base = url.rstrip("/") + "/"

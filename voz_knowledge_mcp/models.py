@@ -1,5 +1,14 @@
 from dataclasses import dataclass, field
-from typing import List
+from typing import Any, Literal, TypedDict
+
+# The allowed values live here once: type checks, MCP tool schemas and CLI choices all read them.
+SourceMode = Literal["public", "browser"]
+CrawlMode = Literal["auto", "public", "browser"]
+ArchiveSource = Literal["public", "browser", "live"]
+SearchSort = Literal["relevance", "date"]
+AssetType = Literal["link", "image"]
+
+JsonDict = dict[str, Any]  # A finished tool result, ready for json.dumps.
 
 
 @dataclass
@@ -8,10 +17,10 @@ class ParsedPost:
     username: str
     timestamp: str
     body_text: str
-    quotes: List[str] = field(default_factory=list)
-    links: List[str] = field(default_factory=list)
-    images: List[str] = field(default_factory=list)
-    embeds: List[str] = field(default_factory=list)  # Quoted articles, link previews, code: not replies.
+    quotes: list[str] = field(default_factory=list)
+    links: list[str] = field(default_factory=list)
+    images: list[str] = field(default_factory=list)
+    embeds: list[str] = field(default_factory=list)  # Quoted articles, link previews, code: not replies.
 
 
 @dataclass
@@ -19,4 +28,166 @@ class ThreadPage:
     url: str
     title: str
     page_count: int
-    posts: List[ParsedPost] = field(default_factory=list)
+    posts: list[ParsedPost] = field(default_factory=list)
+
+
+# -- archive rows -----------------------------------------------------------------------------------
+
+
+class ThreadRow(TypedDict):
+    url: str
+    title: str
+    page_count: int
+    last_crawled_at: str
+    source_mode: ArchiveSource
+
+
+class PostRow(TypedDict):
+    post_id: str
+    username: str
+    timestamp: str
+    body_text: str
+    quotes_json: str
+    links_json: str
+    images_json: str
+
+
+class FoundPost(TypedDict):
+    thread_url: str
+    title: str
+    post_id: str
+    username: str
+    timestamp: str
+    body_text: str
+
+
+class AssetRow(TypedDict):
+    thread_url: str
+    post_id: str
+    asset_type: AssetType
+    url: str
+    status: str
+
+
+# -- processed posts --------------------------------------------------------------------------------
+
+
+class Asset(TypedDict):
+    asset_type: AssetType
+    url: str
+
+
+class CleanedLinks(TypedDict):
+    useful: list[Asset]
+    removed: list[Asset]
+
+
+class PacketOnly(TypedDict, total=False):
+    thread_index: int
+    noise_reason: str
+
+
+class NormalizedPost(PacketOnly):
+    post_id: str
+    username: str
+    timestamp: str
+    body_text: str
+    quotes: list[str]
+    links: list[str]
+    images: list[str]
+    removed_links: list[Asset]
+    topics: list[str]
+    signal_score: int
+
+
+class CompactPost(TypedDict):
+    post_id: str
+    username: str
+    timestamp: str
+    body_text: str
+    topics: list[str]
+    signal_score: int
+    links: list[str]
+    images: list[str]
+
+
+# -- crawl results ----------------------------------------------------------------------------------
+
+
+class CrawlNotes(TypedDict, total=False):
+    json_path: str
+    public_fallback_error: str
+    browser_fallback_error: str
+
+
+class CrawlResult(CrawlNotes):
+    ok: Literal[True]
+    thread_url: str
+    title: str
+    source_mode: SourceMode
+    pages_read: int
+    posts_saved: int
+    posts: list[PostRow]
+    assets: list[AssetRow]
+
+
+class CrawlFailure(TypedDict):
+    url: str
+    ok: Literal[False]
+    error: str
+
+
+# -- live pages -------------------------------------------------------------------------------------
+
+
+class ListingRow(TypedDict):
+    title: str
+    url: str
+    box: str
+    replies: int
+    views: int
+    started_at: str
+    last_post_at: str
+
+
+class SearchMatch(TypedDict):
+    link: str
+    post_id: str
+    post_number: int
+    author: str
+    posted_at: str
+    excerpt: str
+
+
+class SearchCounters(TypedDict, total=False):
+    replies: int
+
+
+class SearchThread(SearchCounters):
+    title: str
+    url: str
+    box: str
+    box_id: str
+    matches: list[SearchMatch]
+
+
+class ReplyContext(TypedDict, total=False):
+    replying_to: str
+
+
+class PostView(ReplyContext):
+    author: str
+    posted_at: str
+    link: str
+    text: str
+
+
+class SampledThread(TypedDict):
+    title: str
+    url: str
+    pages_total: int
+    pages_read: list[int]
+    posts_read: int
+    posts_omitted: int
+    filler_posts_skipped: int
+    posts: list[PostView]

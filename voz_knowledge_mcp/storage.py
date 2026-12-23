@@ -1,22 +1,22 @@
 import json
 import sqlite3
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional
+from typing import cast
 
 from .knowledge import classify_topics, compact_post
-
-from .models import ParsedPost, ThreadPage
+from .models import ArchiveSource, AssetRow, FoundPost, JsonDict, ParsedPost, PostRow, ThreadPage, ThreadRow
 
 
 class ArchiveStore:
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def save_thread_page(self, page: ThreadPage, source_mode: str) -> Dict[str, int]:
+    def save_thread_page(self, page: ThreadPage, source_mode: ArchiveSource) -> dict[str, int]:
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
             conn.execute(
@@ -47,15 +47,15 @@ class ArchiveStore:
                 (thread_url, scope, summary_markdown, now),
             )
 
-    def get_thread(self, thread_url: str) -> Optional[Dict[str, str]]:
+    def get_thread(self, thread_url: str) -> ThreadRow | None:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT url, title, page_count, last_crawled_at, source_mode FROM threads WHERE url = ?",
                 (thread_url,),
             ).fetchone()
-        return dict(row) if row else None
+        return cast(ThreadRow, dict(row)) if row else None
 
-    def search_archive(self, query: str, limit: int = 50) -> List[Dict[str, str]]:
+    def search_archive(self, query: str, limit: int = 50) -> list[FoundPost]:
         pattern = f"%{query}%"
         with self._connect() as conn:
             rows = conn.execute(
@@ -69,17 +69,15 @@ class ArchiveStore:
                 """,
                 (pattern, pattern, pattern, limit),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [cast(FoundPost, dict(row)) for row in rows]
 
-    def search_archive_grouped(self, query: str, limit_per_group: int = 5, max_matches: int = 500) -> Dict:
+    def search_archive_grouped(self, query: str, limit_per_group: int = 5, max_matches: int = 500) -> JsonDict:
         matches = self.search_archive(query, limit=max_matches)
-        grouped: Dict[str, List[Dict]] = {}
-        for row in matches:
-            row = dict(row)
-            row["topics"] = classify_topics(row)
-            row["signal_score"] = 1
-            for topic in row["topics"]:
-                grouped.setdefault(topic, []).append(row)
+        grouped: dict[str, list[JsonDict]] = {}
+        for match in matches:
+            topics = classify_topics(match)
+            for topic in topics:
+                grouped.setdefault(topic, []).append({**match, "topics": topics, "signal_score": 1})
         groups = {}
         for topic, rows in grouped.items():
             groups[topic] = {
@@ -93,17 +91,17 @@ class ArchiveStore:
             "groups": dict(sorted(groups.items())),
         }
 
-    def list_assets(self, thread_url: Optional[str] = None) -> List[Dict[str, str]]:
+    def list_assets(self, thread_url: str | None = None) -> list[AssetRow]:
         sql = "SELECT thread_url, post_id, asset_type, url, status FROM assets"
-        params = ()
+        params: tuple[str, ...] = ()
         if thread_url:
             sql += " WHERE thread_url = ?"
             params = (thread_url,)
         sql += " ORDER BY thread_url, post_id, asset_type, url"
         with self._connect() as conn:
-            return [dict(row) for row in conn.execute(sql, params).fetchall()]
+            return [cast(AssetRow, dict(row)) for row in conn.execute(sql, params).fetchall()]
 
-    def get_thread_posts(self, thread_url: str) -> List[Dict[str, str]]:
+    def get_thread_posts(self, thread_url: str) -> list[PostRow]:
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -114,7 +112,7 @@ class ArchiveStore:
                 """,
                 (thread_url,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [cast(PostRow, dict(row)) for row in rows]
 
     def count_posts(self, thread_url: str) -> int:
         with self._connect() as conn:
@@ -172,7 +170,7 @@ class ArchiveStore:
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         # sqlite3's own context manager commits but never closes, which locks the file on Windows.
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path)  # noqa: TID251 - closed below.
         conn.row_factory = sqlite3.Row
         try:
             with conn:

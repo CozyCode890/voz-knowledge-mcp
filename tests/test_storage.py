@@ -1,77 +1,49 @@
 import sqlite3
-import tempfile
 import unittest
-from pathlib import Path
 
-from voz_knowledge_mcp.models import ParsedPost, ThreadPage
-from voz_knowledge_mcp.storage import ArchiveStore
+from tests.support import SAMPLE_URL, ArchiveTestCase, sample_page, sample_post
+from voz_knowledge_mcp.models import AssetRow, FoundPost, PostRow, ThreadRow
 
 
-class ArchiveStoreTest(unittest.TestCase):
+class ArchiveStoreTest(ArchiveTestCase):
     def test_upserts_thread_posts_assets_and_searches_without_duplicates(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = ArchiveStore(Path(tmp) / "archive.sqlite")
-            page = ThreadPage(
-                url="https://voz.vn/t/sample.123/",
-                title="Content Creator",
-                page_count=1,
-                posts=[
-                    ParsedPost(
-                        post_id="1001",
-                        username="Dương Pi",
-                        timestamp="2026-01-18T08:30:00+0700",
-                        body_text="Làm content creator không reup với YouTube.",
-                        quotes=[],
-                        links=["https://example.com/course"],
-                        images=["https://voz.vn/data/attachments/1/1234-image.png"],
-                    )
-                ],
-            )
+        link, image = "https://example.com/course", "https://voz.vn/data/attachments/1/1234-image.png"
+        page = sample_page(sample_post("1001", "Làm content creator không reup với YouTube.", links=[link], images=[image]))
 
-            first = store.save_thread_page(page, source_mode="public")
-            second = store.save_thread_page(page, source_mode="public")
-            results = store.search_archive("youtube")
-            assets = store.list_assets("https://voz.vn/t/sample.123/")
+        for _ in range(2):
+            self.assertEqual(self.store.save_thread_page(page, source_mode="public"), {"posts_saved": 1})
 
-            self.assertEqual(first["posts_saved"], 1)
-            self.assertEqual(second["posts_saved"], 1)
-            self.assertEqual(store.count_posts("https://voz.vn/t/sample.123/"), 1)
-            self.assertEqual(len(results), 1)
-            self.assertEqual(results[0]["post_id"], "1001")
-            self.assertEqual({asset["asset_type"] for asset in assets}, {"link", "image"})
+        self.assertEqual(self.store.count_posts(SAMPLE_URL), 1)
+        self.assertEqual([row["post_id"] for row in self.store.search_archive("youtube")], ["1001"])
+        self.assertEqual([(a["asset_type"], a["url"]) for a in self.store.list_assets(SAMPLE_URL)], [("image", image), ("link", link)])
 
     def test_search_archive_defaults_to_50_results(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = ArchiveStore(Path(tmp) / "archive.sqlite")
-            page = ThreadPage(
-                url="https://voz.vn/t/sample.123/",
-                title="YouTube Reup",
-                page_count=1,
-                posts=[
-                    ParsedPost(
-                        post_id=str(1000 + index),
-                        username="tester",
-                        timestamp=f"2026-01-01T00:{index:02d}:00+0700",
-                        body_text=f"youtube reup post {index}",
-                    )
-                    for index in range(60)
-                ],
-            )
-            store.save_thread_page(page, source_mode="public")
+        self.store.save_thread_page(sample_page(*(sample_post(str(1000 + n), f"youtube reup post {n}") for n in range(60))), source_mode="public")
+        self.assertEqual(len(self.store.search_archive("youtube")), 50)
 
-            self.assertEqual(len(store.search_archive("youtube")), 50)
+    def test_rows_have_exactly_the_declared_fields(self):
+        # The row types are cast from SQL results, so the type checker cannot see a column that is missing or misspelt.
+        self.store.save_thread_page(sample_page(sample_post("1", "pin", links=["https://example.com/"])), source_mode="live")
+        thread = self.store.get_thread(SAMPLE_URL)
+        assert thread is not None
+        rows = {
+            ThreadRow: thread,
+            PostRow: self.store.get_thread_posts(SAMPLE_URL)[0],
+            FoundPost: self.store.search_archive("pin")[0],
+            AssetRow: self.store.list_assets()[0],
+        }
+        for declared, row in rows.items():
+            types = {name: int if name == "page_count" else str for name in declared.__annotations__}
+            with self.subTest(declared.__name__):
+                self.assertEqual({name: type(value) for name, value in row.items()}, types)
 
     def test_connections_are_closed_after_use(self):
         # An open handle locks the archive file on Windows.
-        with tempfile.TemporaryDirectory() as tmp:
-            store = ArchiveStore(Path(tmp) / "archive.sqlite")
-            with store._connect() as conn:
-                conn.execute("SELECT 1")
-            try:
-                with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):
-                    conn.execute("SELECT 1")
-            finally:
-                conn.close()
+        with self.store._connect() as conn:
+            conn.execute("SELECT 1")
+        self.addCleanup(conn.close)
+        with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):
+            conn.execute("SELECT 1")
 
 
 if __name__ == "__main__":

@@ -254,11 +254,22 @@ Keep this server local. Do not expose browser CDP ports publicly. Do not commit 
 
 When summarizing forum content, preserve useful source links and avoid presenting unverified claims as facts.
 
-## Test
+## Check a change
 
 ```bash
-python -m unittest discover -s tests -v
+python -m pip install -r requirements-dev.txt
+python -m mypy
+python -m ruff check .
+python -X warn_default_encoding -W error::EncodingWarning -m unittest discover -s tests
 ```
+
+The test options turn a file opened without `encoding=` into an error; Windows would otherwise use a legacy encoding.
+
+A mistake should be caught by the earliest check that can see it:
+
+- **Types** (`voz_knowledge_mcp/models.py`): allowed values, archive rows, posts and crawl results. MCP tool schemas and CLI choices are built from the same types.
+- **Lint** (`pyproject.toml`): code patterns that have already caused a bug here. Add a new one under `banned-api`, with a message saying what to use instead.
+- **Tests** (`tests/`): behaviour, including the top-level fields of the other tool results. Shared set-up is in `tests/support.py`.
 
 ## License
 

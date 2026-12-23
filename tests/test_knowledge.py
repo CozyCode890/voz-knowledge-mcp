@@ -1,147 +1,93 @@
-import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
-from voz_knowledge_mcp.crawler import VozCrawler
-from voz_knowledge_mcp.knowledge import (
-    clean_links,
-    classify_topics,
-    is_noise_post,
-)
-from voz_knowledge_mcp.models import ParsedPost, ThreadPage
-from voz_knowledge_mcp.storage import ArchiveStore
+from tests.support import SAMPLE_URL, ArchiveTestCase, CrawlerTestCase, sample_page, sample_post
+from voz_knowledge_mcp.knowledge import classify_topics, clean_links, is_noise_post
 
 
-class KnowledgeProcessingTest(unittest.TestCase):
+class ClassificationTest(unittest.TestCase):
     def test_clean_links_removes_forum_noise_but_keeps_real_resources(self):
-        cleaned = clean_links(
-            [
-                "https://voz.vn/goto/post?id=123",
-                "https://voz.vn/u/975385/",
-                "https://data.voz.vn/styles/next/xenforo/smilies/popopo/beauty.png",
-                "data:image/gif;base64,AAAA",
-                "https://voz.vn/attachments/file-webp.123/",
-                "https://voz.vn/t/hoi-tao-anh-ai.1196613/post-40467635",
-                "https://youtube.com/@example",
-                "https://www.reddit.com/r/PartneredYoutube/comments/abc",
-                "https://www.facebook.com/share/r/abc/",
-                "https://vt.tiktok.com/abc/",
-                "https://t.me/example",
-            ],
-            ["https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/1f602.png"],
-        )
+        useful = [
+            "https://voz.vn/attachments/file-webp.123/",
+            "https://voz.vn/t/hoi-tao-anh-ai.1196613/post-40467635",
+            "https://youtube.com/@example",
+            "https://www.reddit.com/r/PartneredYoutube/comments/abc",
+            "https://www.facebook.com/share/r/abc/",
+            "https://vt.tiktok.com/abc/",
+            "https://t.me/example",
+        ]
+        noise = [
+            "https://voz.vn/goto/post?id=123",
+            "https://voz.vn/u/975385/",
+            "https://data.voz.vn/styles/next/xenforo/smilies/popopo/beauty.png",
+            "data:image/gif;base64,AAAA",
+        ]
+        emoji = "https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/1f602.png"
 
-        useful = {item["url"] for item in cleaned["useful"]}
-        removed = {item["url"] for item in cleaned["removed"]}
+        cleaned = clean_links([*noise, *useful], [emoji])
 
-        self.assertIn("https://voz.vn/attachments/file-webp.123/", useful)
-        self.assertIn("https://voz.vn/t/hoi-tao-anh-ai.1196613/post-40467635", useful)
-        self.assertIn("https://youtube.com/@example", useful)
-        self.assertIn("https://www.reddit.com/r/PartneredYoutube/comments/abc", useful)
-        self.assertIn("https://www.facebook.com/share/r/abc/", useful)
-        self.assertIn("https://vt.tiktok.com/abc/", useful)
-        self.assertIn("https://t.me/example", useful)
-        self.assertIn("https://voz.vn/goto/post?id=123", removed)
-        self.assertIn("https://voz.vn/u/975385/", removed)
-        self.assertIn("data:image/gif;base64,AAAA", removed)
+        self.assertEqual([item["url"] for item in cleaned["useful"]], useful)
+        self.assertEqual([item["url"] for item in cleaned["removed"]], [*noise, emoji])
 
     def test_noise_filter_keeps_short_real_questions(self):
-        self.assertEqual(is_noise_post({"body_text": "đánh dấu"})[0], True)
-        self.assertEqual(is_noise_post({"body_text": "Dạ e cám ơn bác"})[0], True)
-        self.assertEqual(is_noise_post({"body_text": "Content dùng AI hay sao bác"})[0], False)
-        self.assertEqual(is_noise_post({"body_text": "Bao nhiêu follow thì bật đc fb reel ạ"})[0], False)
+        cases = {
+            "đánh dấu": True,
+            "Dạ e cám ơn bác": True,
+            "Content dùng AI hay sao bác": False,
+            "Bao nhiêu follow thì bật đc fb reel ạ": False,
+        }
+        self.assertEqual({text: is_noise_post({"body_text": text})[0] for text in cases}, cases)
 
     def test_classify_topics_covers_core_thread_families(self):
-        self.assertIn("facebook_reels", classify_topics({"body_text": "reels rpm page facebook view us"}))
-        self.assertIn("ai_policy", classify_topics({"body_text": "AI voice bị NDKTT nội dung sử dụng lại"}))
-        self.assertIn("affiliate", classify_topics({"body_text": "gắn giỏ shopee amazon affiliate"}))
-        self.assertIn("copyright_music", classify_topics({"body_text": "public domain nhạc cover suno bản quyền"}))
+        cases = {
+            "facebook_reels": "reels rpm page facebook view us",
+            "ai_policy": "AI voice bị NDKTT nội dung sử dụng lại",
+            "affiliate": "gắn giỏ shopee amazon affiliate",
+            "copyright_music": "public domain nhạc cover suno bản quyền",
+        }
+        for topic, text in cases.items():
+            with self.subTest(topic):
+                self.assertIn(topic, classify_topics({"body_text": text}))
 
-    def test_search_archive_grouped_groups_matching_posts(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = ArchiveStore(Path(tmp) / "archive.sqlite")
-            store.save_thread_page(
-                ThreadPage(
-                    url="https://voz.vn/t/sample.123/",
-                    title="Content Creator",
-                    page_count=1,
-                    posts=[
-                        ParsedPost("1", "a", "2026-01-01T00:00:00+0700", "affiliate shopee gắn giỏ"),
-                        ParsedPost("2", "b", "2026-01-01T00:01:00+0700", "affiliate amazon market us"),
-                        ParsedPost("3", "c", "2026-01-01T00:02:00+0700", "youtube affiliate review"),
-                    ],
-                ),
-                source_mode="public",
-            )
 
-            grouped = store.search_archive_grouped("affiliate", limit_per_group=2)
+class GroupedSearchTest(ArchiveTestCase):
+    def test_groups_matching_posts(self):
+        texts = ("affiliate shopee gắn giỏ", "affiliate amazon market us", "youtube affiliate review")
+        self.store.save_thread_page(sample_page(*(sample_post(str(n), text) for n, text in enumerate(texts, 1))), source_mode="public")
 
-            self.assertEqual(grouped["query"], "affiliate")
-            self.assertGreaterEqual(grouped["total_matches"], 3)
-            self.assertIn("affiliate", grouped["groups"])
-            self.assertLessEqual(len(grouped["groups"]["affiliate"]["posts"]), 2)
+        grouped = self.store.search_archive_grouped("affiliate", limit_per_group=2)
 
+        self.assertEqual((grouped["query"], grouped["total_matches"]), ("affiliate", 3))
+        self.assertEqual(grouped["groups"]["affiliate"]["count"], 3)
+        self.assertEqual(len(grouped["groups"]["affiliate"]["posts"]), 2)
+
+
+class ThreadReportsTest(CrawlerTestCase):
     def test_build_thread_packet_and_topic_digest_use_full_thread(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            crawler = VozCrawler(ArchiveStore(Path(tmp) / "archive.sqlite"), Path(tmp) / "archive")
+        page = sample_page(
+            sample_post("1", "đánh dấu"),
+            sample_post("2", "AI voice dễ NDKTT nội dung sử dụng lại", links=["https://www.reddit.com/r/PartneredYoutube/comments/abc"]),
+            sample_post("3", "facebook reels rpm view US nhiệm vụ", images=["https://voz.vn/attachments/a.webp.123/"]),
+            sample_post("4", "affiliate shopee gắn giỏ link comment ít click"),
+        )
+        self.crawl_with(lambda _mode: page)
+        packet = self.crawler.build_thread_packet(SAMPLE_URL, mode="public")
+        digest = self.crawler.topic_digest(SAMPLE_URL, "affiliate", mode="public")
 
-            def fake_crawl(url, mode, max_pages):
-                return [
-                    ThreadPage(
-                        url=url,
-                        title="Content Creator",
-                        page_count=1,
-                        posts=[
-                            ParsedPost("1", "hropro", "2026-01-01T00:00:00+0700", "đánh dấu"),
-                            ParsedPost("2", "hropro", "2026-01-01T00:01:00+0700", "AI voice dễ NDKTT nội dung sử dụng lại", links=["https://www.reddit.com/r/PartneredYoutube/comments/abc"]),
-                            ParsedPost("3", "user", "2026-01-01T00:02:00+0700", "facebook reels rpm view US nhiệm vụ", images=["https://voz.vn/attachments/a.webp.123/"]),
-                            ParsedPost("4", "user", "2026-01-01T00:03:00+0700", "affiliate shopee gắn giỏ link comment ít click"),
-                        ],
-                    )
-                ]
-
-            with patch.object(crawler, "_crawl_with_mode", side_effect=fake_crawl):
-                packet = crawler.build_thread_packet("https://voz.vn/t/sample.123/", mode="public")
-                digest = crawler.topic_digest("https://voz.vn/t/sample.123/", "affiliate", mode="public")
-
-            self.assertEqual(packet["total_posts"], 4)
-            self.assertEqual(packet["clean_posts"], 3)
-            self.assertIn("packet_path", packet)
-            self.assertTrue(Path(packet["packet_path"]).exists())
-            self.assertIn("ai_policy", packet["topic_clusters"])
-            self.assertIn("facebook_reels", packet["topic_clusters"])
-            self.assertEqual(digest["topic"], "affiliate")
-            self.assertEqual(digest["matching_posts"], 1)
-            self.assertEqual(digest["posts"][0]["post_id"], "4")
+        self.assertEqual((packet["total_posts"], packet["clean_posts"]), (4, 3))
+        self.assertTrue(Path(packet["packet_path"]).exists())
+        self.assertLessEqual({"ai_policy", "facebook_reels"}, set(packet["topic_clusters"]))
+        self.assertEqual((digest["topic"], [post["post_id"] for post in digest["posts"]]), ("affiliate", ["4"]))
+        self.assertEqual(digest["matching_posts"], 1)
 
     def test_summarize_thread_writes_human_report_under_reports(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            crawler = VozCrawler(
-                ArchiveStore(Path(tmp) / "archive.sqlite"),
-                Path(tmp) / "archive",
-                reports_dir=Path(tmp) / "reports" / "voz",
-            )
+        self.crawl_with(lambda _mode: sample_page(sample_post("1", "kinh nghiệm làm youtube shorts")))
+        result = self.crawler.summarize_thread(SAMPLE_URL, mode="public")
 
-            def fake_crawl(url, mode, max_pages):
-                return [
-                    ThreadPage(
-                        url=url,
-                        title="Content Creator",
-                        page_count=1,
-                        posts=[
-                            ParsedPost("1", "user", "2026-01-01T00:00:00+0700", "kinh nghiệm làm youtube shorts"),
-                        ],
-                    )
-                ]
-
-            with patch.object(crawler, "_crawl_with_mode", side_effect=fake_crawl):
-                result = crawler.summarize_thread("https://voz.vn/t/sample.123/", mode="public")
-
-            report_path = Path(result["report_path"])
-            self.assertTrue(report_path.exists())
-            self.assertEqual(report_path.parent, Path(tmp) / "reports" / "voz" / "summaries")
-            self.assertNotIn("markdown_path", result)
+        report = Path(result["report_path"])
+        self.assertTrue(report.exists())
+        self.assertEqual(report.parent, self.reports / "summaries")
+        self.assertNotIn("markdown_path", result)
 
 
 if __name__ == "__main__":

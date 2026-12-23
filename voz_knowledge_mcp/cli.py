@@ -2,10 +2,18 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import get_args
 
 from .crawler import VozCrawler
 from .live import LiveVoz
+from .models import CrawlMode, SearchSort
 from .storage import ArchiveStore
+
+
+def positive_int(value: str) -> int:
+    if not value.isdecimal() or int(value) < 1:
+        raise argparse.ArgumentTypeError(f"must be a whole number, 1 or more, not {value!r}")
+    return int(value)
 
 
 def build_crawler(args: argparse.Namespace) -> VozCrawler:
@@ -26,61 +34,62 @@ def main() -> None:
 
     read = sub.add_parser("read-thread")
     read.add_argument("url")
-    read.add_argument("--mode", default="auto", choices=["auto", "public", "browser"])
-    read.add_argument("--max-pages", type=int)
+    read.add_argument("--mode", default="auto", choices=get_args(CrawlMode))
+    read.add_argument("--max-pages", type=positive_int)
 
     summary = sub.add_parser("summarize-thread")
     summary.add_argument("url")
-    summary.add_argument("--mode", default="auto", choices=["auto", "public", "browser"])
+    summary.add_argument("--mode", default="auto", choices=get_args(CrawlMode))
 
     search = sub.add_parser("search-archive")
     search.add_argument("query")
-    search.add_argument("--limit", type=int, default=50)
+    search.add_argument("--limit", type=positive_int, default=50)
 
     grouped = sub.add_parser("search-archive-grouped")
     grouped.add_argument("query")
-    grouped.add_argument("--limit-per-group", type=int, default=5)
-    grouped.add_argument("--max-matches", type=int, default=500)
+    grouped.add_argument("--limit-per-group", type=positive_int, default=5)
+    grouped.add_argument("--max-matches", type=positive_int, default=500)
 
     links = sub.add_parser("extract-links")
     links.add_argument("url")
-    links.add_argument("--mode", default="auto", choices=["auto", "public", "browser"])
+    links.add_argument("--mode", default="auto", choices=get_args(CrawlMode))
 
     packet = sub.add_parser("build-thread-packet")
     packet.add_argument("url")
-    packet.add_argument("--mode", default="auto", choices=["auto", "public", "browser"])
-    packet.add_argument("--max-posts", type=int)
+    packet.add_argument("--mode", default="auto", choices=get_args(CrawlMode))
+    packet.add_argument("--max-posts", type=positive_int)
 
     digest = sub.add_parser("topic-digest")
     digest.add_argument("url")
     digest.add_argument("topic")
-    digest.add_argument("--mode", default="auto", choices=["auto", "public", "browser"])
-    digest.add_argument("--max-posts", type=int, default=200)
+    digest.add_argument("--mode", default="auto", choices=get_args(CrawlMode))
+    digest.add_argument("--max-posts", type=positive_int, default=200)
 
     ask = sub.add_parser("ask", help="search VOZ live and read the best threads")
     ask.add_argument("query")
     ask.add_argument("--box")
-    ask.add_argument("--max-threads", type=int, default=3)
+    ask.add_argument("--max-threads", type=positive_int, default=3)
 
     live = sub.add_parser("search", help="search VOZ live and list threads")
     live.add_argument("query")
     live.add_argument("--box")
-    live.add_argument("--sort", default="relevance", choices=["relevance", "date"])
-    live.add_argument("--newer-than-days", type=int)
+    live.add_argument("--sort", default="relevance", choices=get_args(SearchSort))
+    live.add_argument("--newer-than-days", type=positive_int)
     live.add_argument("--title-only", action="store_true")
-    live.add_argument("--limit", type=int, default=10)
+    live.add_argument("--limit", type=positive_int, default=10)
 
     hot = sub.add_parser("hot", help="list the most active threads right now")
     hot.add_argument("--box")
     hot.add_argument("--topic")
-    hot.add_argument("--limit", type=int, default=10)
+    hot.add_argument("--limit", type=positive_int, default=10)
 
     pages = sub.add_parser("read-pages", help="read a thread completely, one chunk at a time")
     pages.add_argument("url")
-    pages.add_argument("--start-page", type=int, default=1)
+    pages.add_argument("--start-page", type=positive_int, default=1)
 
     args = parser.parse_args()
     crawler = build_crawler(args)
+    result: object
     if args.command == "ask":
         result = LiveVoz(crawler).ask(args.query, box=args.box, max_threads=args.max_threads)
     elif args.command == "search":

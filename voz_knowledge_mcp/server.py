@@ -1,16 +1,21 @@
 import functools
 import os
+from collections.abc import Callable
 from pathlib import Path
-from typing import List, Literal, Optional
+from typing import ParamSpec, TypeVar
 
 import requests
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import PositiveInt
 
 from .crawler import VozCrawler, VozCrawlerError
 from .live import LiveVoz, VerificationNeeded
+from .models import CrawlFailure, CrawlMode, CrawlResult, FoundPost, JsonDict, SearchSort
 from .storage import ArchiveStore
 
+P = ParamSpec("P")
+R = TypeVar("R")
 
 ARCHIVE_DIR = Path(os.environ.get("VOZ_ARCHIVE_DIR", "archive"))
 REPORTS_DIR = Path(os.environ.get("VOZ_REPORTS_DIR", "reports/voz"))
@@ -27,17 +32,18 @@ mcp = MCPServer(
 )
 
 
-def tool(function):
+def tool(function: Callable[P, R]) -> Callable[P, R]:
     """Register a tool whose expected failures reach the AI client; MCP hides the text of other exceptions."""
 
     @functools.wraps(function)
-    def wrapper(*args, **kwargs):
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
         try:
             return function(*args, **kwargs)
         except (ValueError, VozCrawlerError, VerificationNeeded, requests.RequestException) as exc:
             raise ToolError(str(exc)) from exc
 
-    return mcp.tool()(wrapper)
+    # Results stay plain text: a second, structured copy would double their size in the client's context.
+    return mcp.tool(structured_output=False)(wrapper)
 
 
 def _crawler() -> VozCrawler:
@@ -49,7 +55,7 @@ def _live() -> LiveVoz:
 
 
 @tool
-def ask_voz(query: str = "", urls: Optional[List[str]] = None, box: Optional[str] = None, max_threads: int = 3) -> dict:
+def ask_voz(query: str = "", urls: list[str] | None = None, box: str | None = None, max_threads: PositiveInt = 3) -> JsonDict:
     """Search VOZ live, read the most relevant threads, and return dated, linked posts to answer a question from.
 
     query: 2-4 keywords, not a full sentence. VOZ requires every word to match, so drop filler words.
@@ -64,24 +70,24 @@ def ask_voz(query: str = "", urls: Optional[List[str]] = None, box: Optional[str
 @tool
 def search_voz(
     query: str,
-    box: Optional[str] = None,
-    sort: Literal["relevance", "date"] = "relevance",
-    newer_than_days: Optional[int] = None,
+    box: str | None = None,
+    sort: SearchSort = "relevance",
+    newer_than_days: PositiveInt | None = None,
     title_only: bool = False,
-    limit: int = 10,
-) -> dict:
+    limit: PositiveInt = 10,
+) -> JsonDict:
     """Search VOZ live by keyword and list matching threads with links. Use 2-4 keywords; every word must match."""
     return _live().search(query, box=box, sort=sort, newer_than_days=newer_than_days, title_only=title_only, limit=limit)
 
 
 @tool
-def hot_threads(box: Optional[str] = None, topic: Optional[str] = None, limit: int = 10) -> dict:
+def hot_threads(box: str | None = None, topic: str | None = None, limit: PositiveInt = 10) -> JsonDict:
     """List the threads being discussed most on VOZ right now, optionally within one box or matching a topic."""
     return _live().hot(box=box, topic=topic, limit=limit)
 
 
 @tool
-def read_voz_pages(url: str, start_page: int = 1) -> dict:
+def read_voz_pages(url: str, start_page: PositiveInt = 1) -> JsonDict:
     """Read a VOZ thread completely, in chunks, for in-depth research.
 
     Call again with start_page=next_page until next_page is null. For a research request, search_voz first, read each
@@ -91,61 +97,61 @@ def read_voz_pages(url: str, start_page: int = 1) -> dict:
 
 
 @tool
-def save_voz_report(title: str, markdown: str) -> dict:
+def save_voz_report(title: str, markdown: str) -> JsonDict:
     """Save a finished research report as a new Markdown file under reports/voz/. Never overwrites a report."""
     return _live().save_report(title, markdown)
 
 
 @tool
-def read_thread(url: str, mode: str = "auto", max_pages: Optional[int] = None) -> dict:
+def read_thread(url: str, mode: CrawlMode = "auto", max_pages: PositiveInt | None = None) -> CrawlResult:
     """Read a VOZ thread, archive posts/assets, and return crawl metadata."""
     return _crawler().read_thread(url, mode=mode, max_pages=max_pages)
 
 
 @tool
-def summarize_thread(url: str, mode: str = "auto") -> dict:
+def summarize_thread(url: str, mode: CrawlMode = "auto") -> JsonDict:
     """Create a lightweight Markdown summary from archived VOZ thread content."""
     return _crawler().summarize_thread(url, mode=mode)
 
 
 @tool
-def search_archive(query: str, limit: int = 50) -> list:
+def search_archive(query: str, limit: PositiveInt = 50) -> list[FoundPost]:
     """Search archived VOZ posts by thread title, username, or body text."""
     return ArchiveStore(DB_PATH).search_archive(query, limit=limit)
 
 
 @tool
-def search_archive_grouped(query: str, limit_per_group: int = 5, max_matches: int = 500) -> dict:
+def search_archive_grouped(query: str, limit_per_group: PositiveInt = 5, max_matches: PositiveInt = 500) -> JsonDict:
     """Search archived VOZ posts and group matches by heuristic topic."""
     return ArchiveStore(DB_PATH).search_archive_grouped(query, limit_per_group=limit_per_group, max_matches=max_matches)
 
 
 @tool
-def extract_links(url: str, mode: str = "auto") -> dict:
+def extract_links(url: str, mode: CrawlMode = "auto") -> JsonDict:
     """Read a VOZ thread and return archived links/images/files."""
     return _crawler().extract_links(url, mode=mode)
 
 
 @tool
-def crawl_threads(urls: List[str], mode: str = "auto", max_pages: Optional[int] = None) -> list:
+def crawl_threads(urls: list[str], mode: CrawlMode = "auto", max_pages: PositiveInt | None = None) -> list[CrawlResult | CrawlFailure]:
     """Crawl multiple VOZ thread URLs into the local archive."""
     return _crawler().crawl_threads(urls, mode=mode, max_pages=max_pages)
 
 
 @tool
-def build_thread_packet(url: str, mode: str = "auto", max_posts: Optional[int] = None) -> dict:
+def build_thread_packet(url: str, mode: CrawlMode = "auto", max_posts: PositiveInt | None = None) -> JsonDict:
     """Build a full clean/topic packet for insight synthesis and write it to archive/packets."""
     return _crawler().build_thread_packet(url, mode=mode, max_posts=max_posts)
 
 
 @tool
-def topic_digest(url: str, topic: str, mode: str = "auto", max_posts: int = 200) -> dict:
+def topic_digest(url: str, topic: str, mode: CrawlMode = "auto", max_posts: PositiveInt = 200) -> JsonDict:
     """Digest one topic from the full archived VOZ thread instead of relying on search limits."""
     return _crawler().topic_digest(url, topic=topic, mode=mode, max_posts=max_posts)
 
 
 @tool
-def setup_browser_cdp() -> dict:
+def setup_browser_cdp() -> JsonDict:
     """Launch installed Chromium-family browsers with local CDP ports for browser fallback."""
     return _crawler().cdp_manager.setup()
 

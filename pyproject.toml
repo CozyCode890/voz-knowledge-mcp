@@ -1,0 +1,48 @@
+# Tool settings only: the app is still installed from requirements.txt.
+
+[tool.ruff]
+target-version = "py310"
+line-length = 160
+
+[tool.ruff.lint]
+preview = true
+explicit-preview-rules = true # Only the preview rules named in full below.
+select = [
+    "E", "W", "F", "I", "UP", # style, imports, modern syntax
+    "B", "PIE", "RUF", "SIM", "ASYNC", "PLE", "PLW", # likely bugs
+    "BLE", "S", "DTZ", # swallowed exceptions, security, naive dates
+    "ANN", # every function in the package is typed
+    "PT", # test assertions that can pass by accident
+    "TID251", # the banned APIs below
+    "PLW1514", # files opened without an encoding, where ruff can tell it is a file. The README test command catches the rest.
+]
+ignore = [
+    "PT009", "PT027", # the suite uses unittest, not pytest
+    "S603", # the browser command is a list built from fixed paths
+    "RUF001", "RUF002", "RUF003", # Vietnamese text
+]
+
+# Bugs this project has already had. Each message says what to use instead.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"datetime.datetime.fromisoformat".msg = "Python 3.10 rejects VOZ's '+0700' offset. Use strptime with %z."
+"sqlite3.connect".msg = "Its context manager never closes the file, which locks it on Windows. Use ArchiveStore._connect."
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["ANN", "S", "PLW1514"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["voz_knowledge_mcp", "tests"]
+strict = true
+warn_unreachable = true
+enable_error_code = ["exhaustive-match", "possibly-undefined", "redundant-expr", "truthy-bool"]
+
+[[tool.mypy.overrides]]
+module = "playwright_captcha.*" # Ships no type information.
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "tests.*" # Test bodies are checked, but test methods need no annotations.
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_calls = false
