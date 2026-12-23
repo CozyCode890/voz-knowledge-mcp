@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 
 from tests.support import SAMPLE_URL, ArchiveTestCase, CrawlerTestCase, sample_page, sample_post
-from voz_knowledge_mcp.knowledge import classify_topics, clean_links, is_noise_post
+from voz_knowledge_mcp.knowledge import classify_topics, clean_links, is_noise_post, is_noise_url
 
 
 class ClassificationTest(unittest.TestCase):
@@ -28,6 +28,11 @@ class ClassificationTest(unittest.TestCase):
 
         self.assertEqual([item["url"] for item in cleaned["useful"]], useful)
         self.assertEqual([item["url"] for item in cleaned["removed"]], [*noise, emoji])
+
+    def test_profile_links_are_noise_with_or_without_a_name(self):
+        for url in ("https://voz.vn/u/123/", "https://voz.vn/u/ten-nguoi-dung.123/", "https://voz.vn/u/ten-nguoi-dung.123"):
+            self.assertTrue(is_noise_url(url), url)
+        self.assertFalse(is_noise_url("https://voz.vn/t/ten-thread.123/"))
 
     def test_noise_filter_keeps_short_real_questions(self):
         cases = {

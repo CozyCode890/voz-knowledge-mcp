@@ -111,6 +111,21 @@ def parse_listing(html: str) -> list[ListingRow]:
     return rows
 
 
+def _post_text(post: ParsedPost) -> str:
+    return " ".join([post.body_text, *post.embeds]).strip()
+
+
+def shared_limit(lengths: list[int], room: int) -> int:
+    """The longest text that lets all of them fit: what short texts leave unused goes to the long ones."""
+    left = len(lengths)
+    for length in sorted(lengths):
+        if length * left > room:
+            return room // left
+        room -= length
+        left -= 1
+    return max(lengths, default=0)
+
+
 def heat(row: ListingRow, now: datetime) -> float:
     """Rank by replies and views per hour of age, fading out threads that have gone quiet."""
 
@@ -265,7 +280,7 @@ class LiveVoz:
             "url": url,
             "pages_total": first.page_count,
             "pages_read": numbers,
-            "posts_read": len(posts),
+            "posts_read": len(kept),
             "posts_omitted": len(useful) - len(kept),
             "filler_posts_skipped": len(posts) - len(useful),
             "posts": [kept[index] for index in sorted(kept)],
@@ -292,9 +307,9 @@ class LiveVoz:
             if number > total:  # VOZ serves the last page for numbers past the end.
                 break
             useful = [post for post in page.posts if not self._is_noise(post)]
-            # A single page always fits: posts are only shortened when 20 long ones would overflow the result.
+            # A single page always fits: the longest posts are cut only when the page would overflow the result.
             overhead = sum(self._size(self._post_view(url, post, 0)) for post in useful)
-            limit = max((RESULT_CHARS - overhead) // max(len(useful), 1), 300)
+            limit = max(shared_limit([len(_post_text(post)) for post in useful], RESULT_CHARS - overhead), 300)
             page_views = [self._post_view(url, post, limit) for post in useful]
             size = sum(self._size(view) for view in page_views)
             if pages and used + size > RESULT_CHARS:
@@ -412,7 +427,7 @@ class LiveVoz:
         return len(json.dumps(view, ensure_ascii=False, indent=2))
 
     def _post_view(self, url: str, post: ParsedPost, max_chars: int) -> PostView:
-        text = " ".join([post.body_text, *post.embeds]).strip()
+        text = _post_text(post)
         view: PostView = {
             "author": post.username,
             "posted_at": post.timestamp,

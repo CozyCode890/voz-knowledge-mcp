@@ -79,7 +79,7 @@ def is_noise_url(url: str) -> bool:
         return False
     noise_patterns = [
         r"voz\.vn/goto/post\?id=",
-        r"voz\.vn/u/\d+/?$",
+        r"voz\.vn/u/[^/]+/?$",
         r"voz\.vn/members/",
         r"voz\.vn/account/",
         r"voz\.vn/login/",

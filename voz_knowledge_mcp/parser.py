@@ -91,13 +91,18 @@ class VozParser:
             quote_text = self._clean_text(quote.get_text(" ", strip=True))
             if quote_text:
                 quotes.append(quote_text)
-                if not (quote.get("data-quote") or quote.get("data-source")):
+                if not self._is_reply(quote):
                     embeds.append(self._clean_text(f"{quote_text} {attribute(quote, 'data-url')}"))
             quote.decompose()
 
         body_text = self._clean_text(body_clone.get_text(" ", strip=True))
-        links = self._extract_links(body, base_url, body_text)
-        images = self._extract_images(body, base_url)
+        # A link inside a quoted reply belongs to the person quoted.
+        own = BeautifulSoup(str(body), "html.parser")
+        for quote in own.select("[data-quote], [data-source]"):
+            if not quote.decomposed and self._is_reply(quote):
+                quote.decompose()
+        links = self._extract_links(own, base_url, body_text)
+        images = self._extract_images(own, base_url)
         links.extend(image for image in images if image not in links)
 
         return ParsedPost(
@@ -110,6 +115,10 @@ class VozParser:
             images=self._dedupe(images),
             embeds=embeds,
         )
+
+    def _is_reply(self, quote: Tag) -> bool:
+        """Whether the quote names its source: another post, not an article or a link preview pasted into this one."""
+        return bool(quote.get("data-quote") or quote.get("data-source"))
 
     def _extract_post_id(self, article: Tag) -> str:
         for value in (attribute(article, "data-content"), attribute(article, "id")):

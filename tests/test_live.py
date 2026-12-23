@@ -15,6 +15,7 @@ from voz_knowledge_mcp.live import (
     heat,
     parse_count,
     parse_listing,
+    shared_limit,
 )
 from voz_knowledge_mcp.models import ListingRow
 from voz_knowledge_mcp.parser import linked_place, thread_id, thread_url
@@ -257,6 +258,10 @@ class AskTest(LiveTestCase):
                 self.assertEqual(result["threads"][0]["links_not_read"], ["https://voz.vn/t/a.1/post-9999"])
                 self.assertIn("could not be looked up", live.search("pin", box="Android")["note"])
 
+    def test_only_posts_handed_over_count_as_read(self):
+        result = self.forum(text="dài " * 600).ask(urls=["https://voz.vn/t/a.1/"])
+        self.assertEqual(result["posts_read"], len(result["threads"][0]["posts"]))
+
     def test_threads_over_the_limit_are_listed(self):
         result = self.live(lambda _url: thread_page(1, 1)).ask(urls=[f"https://voz.vn/t/a.{n}/" for n in range(1, 4)], max_threads=2)
         self.assertEqual((result["threads_read"], result["threads_not_read"]), (2, ["https://voz.vn/t/a.3/"]))
@@ -273,6 +278,18 @@ class ReadPagesTest(LiveTestCase):
         self.assertGreater(calls, 1)
         self.assertEqual(len(seen), 140)
         self.assertEqual(len(set(seen)), 140)
+
+    def test_a_long_opening_post_is_whole_when_the_page_has_room(self):
+        page = thread_page(1, 1).replace("có nội dung thật 1<", f"{'hướng dẫn ' * 900}<")
+        opening = self.live(lambda _url: page).read_pages("https://voz.vn/t/a.1/")["posts"][0]
+        self.assertGreater(len(opening["text"]), 8900)
+        self.assertNotIn("[…]", opening["text"])
+
+    def test_long_posts_get_the_room_that_short_ones_leave(self):
+        self.assertEqual(shared_limit([9000] + [40] * 19, 30_000), 9000)
+        self.assertEqual(shared_limit([30_000, 5000] + [100] * 18, 33_000), 26_200)
+        self.assertEqual(shared_limit([9000] * 20, 30_000), 1500)
+        self.assertEqual(shared_limit([], 30_000), 0)
 
     def test_start_past_the_end_stops(self):
         chunk = self.live(lambda url: thread_page(3, 3)).read_pages("https://voz.vn/t/a.1/", start_page=9)

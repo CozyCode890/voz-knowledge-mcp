@@ -37,6 +37,13 @@ class PostTest(unittest.TestCase):
         post = parse_post("Ý kiến" + reply + '<blockquote class="bbCodeBlock">bài báo</blockquote>' + preview)
         self.assertEqual(post.embeds, ["bài báo", "Tiêu đề https://example.com/x"])
 
+    def test_a_link_belongs_to_the_person_who_posted_it(self):
+        quoted = '<a href="https://drive.google.com/x">tải</a><img src="https://voz.vn/a.png">'
+        reply = f'<blockquote class="bbCodeBlock" data-quote="an" data-source="post: 1">{quoted}</blockquote>'
+        article = '<blockquote class="bbCodeBlock"><a href="https://example.com/bai">bài báo</a></blockquote>'
+        post = parse_post(reply + "Link này lừa đảo" + article)
+        self.assertEqual((post.links, post.images), (["https://example.com/bai"], []))
+
     def test_post_with_only_a_quoted_article_is_not_dropped(self):
         self.assertEqual(parse_post('<blockquote class="bbCodeBlock">bài báo</blockquote>').embeds, ["bài báo"])
 
