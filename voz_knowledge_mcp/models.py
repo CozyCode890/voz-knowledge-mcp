@@ -177,6 +177,20 @@ class TitleMatches(UncheckedMatches):
     threads: list[TitleMatch]
 
 
+class ArchivedMatchExtras(TypedDict, total=False):
+    posted_at: str  # Left out when it is unknown.
+    box: str
+
+
+class ArchivedMatch(ArchivedMatchExtras):
+    """A thread read before, with the post in it that fits a search best."""
+
+    title: str
+    url: str  # Of the post.
+    text: str
+    posts_matching: int
+
+
 class PostExtras(TypedDict, total=False):
     replying_to: str
     links: list[str]

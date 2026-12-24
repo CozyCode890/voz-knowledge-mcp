@@ -174,7 +174,12 @@ class VozParser:
 def plain(value: str) -> str:
     """Lowercase and strip Vietnamese accents, so 'dien thoai' matches 'Điện thoại'."""
     decomposed = unicodedata.normalize("NFD", (value or "").lower().replace("đ", "d"))
-    return re.sub(r"\s+", " ", "".join(c for c in decomposed if not unicodedata.combining(c))).strip()
+    return re.sub(r"\s+", " ", re.sub(r"[\u0300-\u036f]+", "", decomposed)).strip()
+
+
+def split_words(text: str) -> list[str]:
+    """The words of a text, without case or accents."""
+    return re.findall(r"[^\W_]+", plain(text))
 
 
 def parse_count(value: str) -> int:

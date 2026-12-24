@@ -77,19 +77,20 @@ def search_voz(
 ) -> JsonDict:
     """Find VOZ threads by title, in a local index of every public thread. Pick from threads in the result, then call ask_voz.
 
-    Always send variants: titles are all it searches, so one wording misses most threads.
+    archived_posts in the result are matching posts from threads read before on this computer: search inside posts, but only those.
+    Always send variants: one wording misses most threads.
     Example: query="laptop chai pin", variants=["laptop phồng pin", "thay pin laptop", "pin laptop tụt"].
 
-    Only if the titles do not lead to an answer, search inside the posts as next_step explains: open search_url in Claude in Chrome,
-    loading its tools first if they are deferred. Do not use the app's built-in browser (Claude_Browser tools): VOZ blocks it.
-    fallback_web_query is for web search, only when Chrome is unavailable or VOZ blocks the page.
+    Only if these do not lead to an answer, search inside all posts as next_step explains: web search first. When that finds too little,
+    or the newest posts matter, open search_url in Claude in Chrome, loading its tools first if they are deferred.
+    Do not use the app's built-in browser (Claude_Browser tools): VOZ blocks it.
 
     query: 2-4 keywords, not a full sentence. Every word must match, so drop filler words. Accents do not matter.
     variants: other keywords for the same thing: synonyms, slang, abbreviations, English. A thread that matches any one of them is found.
     box: optional forum name, e.g. "Android" or "GPU & Màn hình". Usually leave it out; "Điện thoại di động" and other
     buy/sell boxes contain sale listings, not opinions.
-    sort, newer_than_days: by the thread's newest post.
-    title_only: applies only to search_url. After a web search, apply every filter yourself.
+    sort, newer_than_days: by the thread's newest post; in archived_posts, by the post itself.
+    title_only: leaves out archived_posts, and makes search_url search titles. After a web search, apply every filter yourself.
     """
     return _live().search(query, box=box, sort=sort, newer_than_days=newer_than_days, title_only=title_only, variants=variants)
 
@@ -130,7 +131,7 @@ def summarize_thread(url: str) -> JsonDict:
 
 @tool
 def search_archive(query: str, limit: PositiveInt = 50) -> list[FoundPost]:
-    """Search archived VOZ posts by thread title, username, or body text."""
+    """Search archived VOZ posts by thread title, username, or body text. Every word must match; accents do not matter."""
     return ArchiveStore(DB_PATH).search_archive(query, limit=limit)
 
 
@@ -190,9 +191,9 @@ def build_server(auth: AuthSettings | None = None, auth_server_provider: OwnerAu
         instructions=(
             "Reads the VOZ forum (voz.vn). For any question about what VOZ users think or say, the user does not need to "
             "supply a URL: call search_voz with several wordings, which finds threads by title, then call ask_voz with the best links. "
-            "Only if the titles do not lead to an answer, follow next_step to search inside posts: try "
-            "Claude in Chrome first (load its tools if they are deferred), never the app's built-in browser, which VOZ blocks, "
-            "and web search only if that fails. Use hot_threads for what is being discussed now, "
+            "Only if that does not lead to an answer, follow next_step to search inside posts: web search first, then, when it finds too "
+            "little, Claude in Chrome (load its tools if they are deferred), never the app's built-in browser, which VOZ blocks. "
+            "Use hot_threads for what is being discussed now, "
             "and read_voz_pages for in-depth research. "
             f"This server has a skill for each of these jobs: {', '.join(SKILL_DESCRIPTIONS)}. When a request matches one, load it before "
             "calling other tools: as a skill if your client lists it, otherwise with read_skill. "

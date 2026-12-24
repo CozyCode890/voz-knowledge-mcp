@@ -15,8 +15,8 @@ Tách thành 3-5 câu hỏi con mà báo cáo phải trả lời. Ví dụ "nên
 
 ## 2. Tìm thread
 
-1. Mỗi câu hỏi con: `search_voz` với 2-4 từ khoá và 3-6 cách nói khác trong `variants`, gồm cả từ viết tắt và tiếng lóng ("DE", "data engineer", "ra chuồng gà"). Tool chỉ tìm theo tiêu đề, nên ít cách nói thì sót nhiều thread.
-2. Chọn link trong `threads`. Còn câu hỏi con chưa có thread nào hợp thì mới tìm trong nội dung bài, đúng theo `next_step`.
+1. Mỗi câu hỏi con: `search_voz` với 2-4 từ khoá và 3-6 cách nói khác trong `variants`, gồm cả từ viết tắt và tiếng lóng ("DE", "data engineer", "ra chuồng gà"). Tool tìm theo tiêu đề, và trong nội dung những bài đã đọc trước đây, nên ít cách nói thì sót nhiều thread.
+2. Chọn link trong `threads` và `archived_posts`. Còn câu hỏi con chưa có thread nào hợp thì mới tìm trong nội dung mọi bài trên VOZ, đúng theo `next_step`.
 3. Chủ đề còn đang thay đổi: tìm thêm một lượt với `sort="date"`.
 4. Gộp link trùng thread. Bỏ tin rao bán và thread chỉ trùng từ khoá.
 
@@ -42,7 +42,7 @@ Thread dài hơn 30 trang (`pages_total` có trong lần gọi đầu):
 3. **Ý kiến theo nhóm:** người trong nghề, người mới, sinh viên, người tuyển dụng, chỉ khi bài viết tự nói họ là ai.
 4. **Ý kiến đổi theo thời gian,** nếu bài cũ và bài mới khác nhau.
 5. **Chưa chắc:** chỗ mâu thuẫn, chỗ chỉ một người nói, con số không có nguồn.
-6. **Đã đọc:** từng thread kèm số trang đã đọc trên tổng số trang, và cách tìm (chỉ mục tiêu đề, Chrome hay web search).
+6. **Đã đọc:** từng thread kèm số trang đã đọc trên tổng số trang, và cách tìm (chỉ mục tiêu đề, bài đã lưu, web search hay Chrome).
 
 Tách rõ ba thứ: điều bài viết nói thẳng, điều nhiều bài cùng ngụ ý, và điều bạn tự suy ra. VOZ nghiêng về nam, làm IT, sống ở thành phố lớn: nhắc điều này khi nó ảnh hưởng tới kết luận.
 

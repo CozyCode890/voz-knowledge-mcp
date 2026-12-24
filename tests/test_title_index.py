@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import requests
 
-from tests.support import LiveTestCase
+from tests.support import LiveTestCase, sample_page, sample_post
 from voz_knowledge_mcp.crawler import VozCrawlerError
 from voz_knowledge_mcp.live import MAX_BOX_LOOKUPS
 from voz_knowledge_mcp.storage import connect
@@ -315,6 +315,20 @@ class SearchVozTest(IndexTestCase):
             self.assertEqual([(t["url"], t["box"]) for t in result["threads"]], [("https://voz.vn/t/laptop-chai-pin.12/", "Máy tính xách tay")])
             self.assertEqual(len(self.fetched), requests_made)
             self.fetched.clear()
+
+    def test_archived_posts_of_another_box_are_left_out(self):
+        self.update()
+        self.site["https://voz.vn/"] = HOME
+        for slug in ("do-pin-laptop.10", "laptop-chai-pin.12", "la.99"):
+            self.store.save_thread_page(sample_page(sample_post("1", "bị phồng"), title=slug, url=f"https://voz.vn/t/{slug}/"), "live")
+        for number, box in ((10, 47), (12, 72)):
+            with connect(self.index.db_path) as conn:
+                conn.execute("UPDATE threads SET box_id = ?, box = 'Máy tính xách tay' WHERE id = ?", (str(box), number))
+        result = self.voz.search("phồng", box="72")
+        found = {match["title"]: match.get("box") for match in result["archived_posts"]}
+        self.assertEqual(found, {"laptop-chai-pin.12": "Máy tính xách tay", "la.99": None})
+        self.assertIn("without a box may be from another one", result["note"])
+        self.assertEqual(len(self.voz.search("phồng")["archived_posts"]), 3)
 
     def search_in_box(self, *thread_pages):
         """Search box 72 for 20 matching threads: VOZ answers for the first ones with these pages or errors, and refuses the others."""

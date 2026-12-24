@@ -92,7 +92,8 @@ class SkillTest(unittest.TestCase):
     def test_skills_name_only_tools_and_fields_that_exist(self):
         tools = asyncio.run(server.mcp.list_tools())
         known = {tool.name for tool in tools} | {parameter for tool in tools for parameter in tool.input_schema["properties"]}
-        known |= {"next_step", "next_page", "pages_total", "report_path", "checked_at", "pages_read", "links_omitted"}  # Fields of tool results.
+        # Fields of tool results.
+        known |= {"next_step", "archived_posts", "next_page", "pages_total", "report_path", "checked_at", "pages_read", "links_omitted"}
         for name in self.NAMES:
             text = str(server.SKILLS.files[f"{name}/SKILL.md"])
             self.assertEqual(set(re.findall(r"`([a-z]+(?:_[a-z]+)+)\b", text)) - known, set(), name)

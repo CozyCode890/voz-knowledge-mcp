@@ -1,17 +1,22 @@
 import json
+import unicodedata
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import requests
 
-from tests.support import SHORT_LINKS, LiveTestCase, parse_post
+from tests.support import SHORT_LINKS, LiveTestCase, parse_post, sample_page, sample_post
 from voz_knowledge_mcp.crawler import VozCrawlerError
 from voz_knowledge_mcp.live import (
+    EXCERPT_CHARS,
+    MAX_ARCHIVED,
     RESULT_CHARS,
     VIETNAM_TIME,
+    excerpt,
     heat,
     shared_limit,
 )
@@ -119,11 +124,13 @@ class SearchTest(LiveTestCase):
     def test_search_explains_both_ways_and_asks_voz_nothing(self):
         for call in ("search", "ask"):
             result = getattr(self.live(), call)("pin laptop")
-            self.assertEqual((result["needs_search"], result["fallback_web_query"]), (True, "site:voz.vn/t pin laptop"))
+            self.assertEqual((result["needs_search"], result["web_query"]), (True, "site:voz.vn/t pin laptop"))
             self.assertNotIn("ok", result)  # Nothing was found or read yet.
-            chrome_first = ("mcp__claude-in-chrome__", "deferred", "tabs_context_mcp", "search_url", "only after step 1 failed")
-            for text in (*chrome_first, "Never open VOZ in the app's built-in browser", "fallback_web_query", "newest posts may be missing", "ask_voz"):
-                self.assertIn(text, result["next_step"])
+            step = result["next_step"]
+            chrome = ("mcp__claude-in-chrome__", "deferred", "tabs_context_mcp", "search_url", "Never open VOZ in the app's built-in browser")
+            for text in (*chrome, "web_query", "fewer than 3 threads", "newest posts matter", "posts may be missing", "ask_voz"):
+                self.assertIn(text, step)
+            self.assertLess(step.index("1) Web search"), step.index("2) Claude in Chrome"))
         self.assertEqual(self.fetched, [])
 
     def test_unknown_box_lists_the_valid_ones(self):
@@ -148,6 +155,119 @@ class SearchTest(LiveTestCase):
         for call in ("search", "ask"):
             with self.assertRaisesRegex(ValueError, "query is empty"):
                 getattr(self.live(), call)(" ")
+
+
+class ArchivedPostsTest(LiveTestCase):
+    """What search_voz adds from the text of posts read before."""
+
+    def save(self, thread: str, *posts: tuple[str, str, str], title: str = "Tư vấn mua máy") -> None:
+        """posts: (id, day of December 2026 or "" if unknown, text)."""
+        page = sample_page(*(sample_post(number, text) for number, _day, text in posts), title=title, url=f"https://voz.vn/t/{thread}/")
+        for post, (_number, day, _text) in zip(page.posts, posts, strict=True):
+            post.timestamp = f"2026-12-{day}T10:00:00+0700" if day else ""
+        self.store.save_thread_page(page, "live")
+
+    def test_the_best_post_of_each_thread_comes_with_its_link(self):
+        self.save("a.1", ("11", "05", "Dell này pin chai nhanh"), ("12", "06", "Pin: chai, còn 60%"), ("13", "07", "không liên quan"))
+        self.save("b.2", ("21", "20", "thay pin ở đâu"), title="Laptop bị chai")
+        result = self.live().search("chai pin")
+        self.assertEqual(
+            result["archived_posts"],
+            [  # All the words in the post itself come before some of them in the title.
+                {
+                    "title": "Tư vấn mua máy",
+                    "url": "https://voz.vn/t/a.1/post-12",
+                    "text": "Pin: chai, còn 60%",
+                    "posts_matching": 2,
+                    "posted_at": "2026-12-06T10:00:00+0700",
+                },
+                {
+                    "title": "Laptop bị chai",
+                    "url": "https://voz.vn/t/b.2/post-21",
+                    "text": "thay pin ở đâu",
+                    "posts_matching": 1,
+                    "posted_at": "2026-12-20T10:00:00+0700",
+                },
+            ],
+        )
+        self.assertTrue(result["needs_search"])  # The archive never stands for all of VOZ.
+        self.assertIn("archived_posts holds", result["next_step"])
+        self.assertEqual(self.fetched, [])
+
+    def test_variants_sort_and_age_apply(self):
+        self.save("a.1", ("11", "05", "pin chai"))
+        self.save("b.2", ("21", "20", "pin phồng"), title="Máy chai lì")
+        self.save("c.3", ("31", "", "pin chai"))
+        live = self.live()
+
+        def found(**options: Any) -> list[str]:
+            return [match["url"].rpartition("-")[2] for match in live.search("pin chai", **options)["archived_posts"]]
+
+        self.assertEqual(found(), ["11", "31", "21"])
+        self.assertEqual(found(variants=["phồng pin"]), ["21", "11", "31"])
+        self.assertEqual(found(sort="date"), ["21", "11", "31"])
+        with patch.object(live, "_now", return_value=datetime(2026, 12, 24, tzinfo=VIETNAM_TIME)):
+            self.assertEqual(found(newer_than_days=10), ["21"])
+
+    def test_an_unknown_date_is_left_out(self):
+        self.save("a.1", ("11", "", "pin chai"))
+        self.assertNotIn("posted_at", self.live().search("pin chai")["archived_posts"][0])
+
+    def test_a_title_alone_is_no_match_because_the_title_index_has_it(self):
+        self.save("a.1", ("11", "05", "chuẩn bác ơi"), title="Pin chai")
+        result = self.live().search("pin chai")
+        self.assertEqual(result["archived_posts"], [])
+        self.assertNotIn("archived_posts", result["next_step"])
+
+    def test_title_only_leaves_the_posts_out(self):
+        self.save("a.1", ("11", "05", "pin chai"))
+        result = self.live().search("pin chai", title_only=True)
+        self.assertNotIn("archived_posts", result)
+        self.assertNotIn("archived_posts", result["next_step"])
+
+    def test_a_renamed_thread_is_listed_once(self):
+        self.save("cu.1", ("11", "05", "pin chai"))
+        self.save("moi.1", ("11", "05", "pin chai"), ("12", "06", "pin chai"))
+        matches = self.live().search("pin chai")["archived_posts"]
+        self.assertEqual([(match["url"], match["posts_matching"]) for match in matches], [("https://voz.vn/t/moi.1/post-12", 2)])
+
+    def test_links_archived_by_early_versions_do_not_break_the_search(self):
+        for number, url in enumerate(("https://voz.vn/p/5/", "https://voz.vn/t/a.1/page-2"), 1):
+            self.store.save_thread_page(sample_page(sample_post(str(number), "pin chai"), url=url), "public")
+        self.assertEqual([match["url"] for match in self.live().search("pin chai")["archived_posts"]], ["https://voz.vn/t/a.1/post-2"])
+
+    def test_the_list_is_limited(self):
+        for number in range(1, MAX_ARCHIVED + 5):
+            self.save(f"a.{number}", (str(number), "05", "pin chai"))
+        self.assertEqual(len(self.live().search("pin chai")["archived_posts"]), MAX_ARCHIVED)
+
+    def test_ask_voz_reads_the_page_of_an_archived_post(self):
+        self.save("a.1", ("99", "05", "pin chai"))
+        live = self.live(lambda url: thread_page(5 if "post-99" in url else linked_place(url)[0] or 1, 30))
+        asked = live.ask(urls=[live.search("pin chai")["archived_posts"][0]["url"]])
+        self.assertEqual(asked["threads"][0]["pages_read"], [1, 5, 29, 30])
+
+
+class ExcerptTest(unittest.TestCase):
+    def test_a_short_text_is_whole(self):
+        self.assertEqual(excerpt("Pin chai", {"pin"}), "Pin chai")
+
+    def test_a_long_text_is_cut_to_where_the_words_are_together(self):
+        text = "pin " + "x " * 400 + "máy này Điện thoại Pin chai lắm " + "y " * 400
+        for form in ("NFC", "NFD"):
+            cut = excerpt(unicodedata.normalize(form, text), {"dien", "thoai", "pin", "chai"})
+            with self.subTest(form):
+                self.assertIn("máy này Điện thoại Pin chai lắm", cut)
+                self.assertTrue(cut.startswith("[…] ") and cut.endswith(" […]"))
+                self.assertLessEqual(len(cut), EXCERPT_CHARS + 8)
+
+    def test_the_words_may_be_at_either_end_or_only_in_the_title(self):
+        filler = "x " * 400
+        self.assertTrue(excerpt("pin " + filler, {"pin"}).startswith("pin"))
+        end = excerpt(filler + "pin", {"pin"})
+        self.assertTrue(end.endswith("pin"))
+        self.assertGreater(len(end), EXCERPT_CHARS)  # All the room is used.
+        self.assertTrue(excerpt(filler, {"pin"}).startswith("x"))
 
 
 class AskTest(LiveTestCase):
