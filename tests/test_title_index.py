@@ -3,9 +3,12 @@ import time
 import unittest
 from unittest.mock import patch
 
+import requests
+
 from tests.support import LiveTestCase
 from voz_knowledge_mcp.crawler import VozCrawlerError
 from voz_knowledge_mcp.live import MAX_BOX_LOOKUPS
+from voz_knowledge_mcp.storage import connect
 from voz_knowledge_mcp.title_index import NEW_THREADS_URL, SITEMAP_URL, TitleIndex, parse_feed, slug_words
 
 HOME = """<html id="XF"><h3 class="node-title"><a href="/f/may-tinh-xach-tay.47/">Máy tính xách tay</a></h3>
@@ -117,10 +120,10 @@ class UpdateIndexTest(IndexTestCase):
         missing = self.site.pop(FILE_2)
         with self.assertRaises(VozCrawlerError):
             self.update()
-        self.assertFalse(self.index.ready)
+        self.assertIsNone(self.index.updated_at)
         self.site[FILE_2] = missing
         self.assertTrue(self.update())
-        self.assertTrue(self.index.ready)
+        self.assertIsNotNone(self.index.updated_at)
         self.assertEqual(self.fetched, [NEW_THREADS_URL, SITEMAP_URL, FILE_2])
 
     def test_new_threads_in_the_feed_need_a_single_request(self):
@@ -169,6 +172,37 @@ class UpdateIndexTest(IndexTestCase):
             self.update(later_hours=7)
         self.assertEqual(self.found("ban dien thoai"), [11])
 
+    def test_a_new_sitemap_format_is_an_error_and_not_an_empty_forum(self):
+        for name, old, new in (("address", "/</loc><lastmod>", "/latest</loc><lastmod>"), ("date", "T00:00:00+00:00", " 00:00")):
+            with self.subTest(name):
+                changed = {url: self.site[url].replace(old, new) for url in (FILE_1, FILE_2)}
+                with patch.dict(self.site, changed), self.assertRaisesRegex(VozCrawlerError, "format"):
+                    self.update()
+                self.assertIsNone(self.index.updated_at)
+        self.site |= dict.fromkeys((FILE_1, FILE_2), sitemap_file())
+        with self.assertRaisesRegex(VozCrawlerError, "names no threads"):
+            self.update()
+        self.assertIsNone(self.index.updated_at)
+
+    def test_a_feed_that_cannot_be_read_does_not_pass_for_no_news(self):
+        self.update()
+        updated_at = self.index.updated_at
+        self.site[NEW_THREADS_URL] = feed()
+        with self.assertRaisesRegex(VozCrawlerError, "feed"):
+            self.update(later_hours=1)
+        self.assertEqual(self.index.updated_at, updated_at)
+
+    def test_searches_can_read_while_an_update_writes(self):
+        self.update()
+        with connect(self.index.db_path) as reader:
+            rows = reader.execute("SELECT id FROM threads")
+            rows.fetchone()  # A search under way. Without WAL, the update could not commit until it ends.
+            with connect(self.index.db_path) as writer:
+                writer.execute("PRAGMA busy_timeout = 0")
+                writer.execute("DELETE FROM threads WHERE id = 10")
+            self.assertEqual(len(rows.fetchall()), 5)
+        self.assertEqual(self.found("do pin laptop"), [])
+
     def test_the_sitemap_cannot_send_requests_elsewhere(self):
         self.site[SITEMAP_URL] = sitemap_list("http://127.0.0.1/x.xml")
         with self.assertRaisesRegex(VozCrawlerError, "another site"):
@@ -200,7 +234,7 @@ class UpdateIndexTest(IndexTestCase):
         self.assertIs(TitleIndex._running[self.index.db_path], first)
         release.set()
         first.join(10)
-        self.assertTrue(self.index.ready)
+        self.assertIsNotNone(self.index.updated_at)
         self.assertFalse(self.index.update_in_background(fetch))
         self.assertIs(TitleIndex._running[self.index.db_path], first)
 
@@ -240,8 +274,21 @@ class SearchVozTest(IndexTestCase):
     def test_the_server_builds_the_index_while_it_answers(self):
         self.voz.keep_index_fresh = True
         self.assertEqual(self.voz.search("chai pin")["threads"][0]["url"], "https://voz.vn/t/laptop-chai-pin.12/")
-        with patch.object(self.index, "update_in_background", return_value=True), patch.object(TitleIndex, "ready", False):
+        with patch.object(self.index, "update_in_background", return_value=True), patch.object(TitleIndex, "updated_at", None):
             self.assertIn("being built now", self.voz.search("pin")["note"])
+
+    def test_the_update_reads_voz_in_its_own_session(self):
+        # requests.Session is not safe to share between threads, and the search goes on using its own.
+        self.voz.keep_index_fresh = True
+        with patch.object(self.index, "update_in_background", return_value=False) as update:
+            self.voz.search("pin")
+        self.assertIsNot(update.call_args.args[0].__self__.http, self.voz.http)
+
+    def test_dates_are_those_of_vietnam_and_left_out_when_unknown(self):
+        self.site[FILE_1] = sitemap_file(("loa-toi.10", "20"), ("loa-la.12", "??")).replace("20T00:00:00", "20T18:00:00")
+        self.update()
+        threads = {thread["title"]: thread.get("last_post_at") for thread in self.voz.search("loa")["threads"]}
+        self.assertEqual(threads, {"loa toi": "2026-12-21", "loa la": None})
 
     def test_an_old_index_says_so(self):
         self.update(later_hours=-72)
@@ -269,15 +316,35 @@ class SearchVozTest(IndexTestCase):
             self.assertEqual(len(self.fetched), requests_made)
             self.fetched.clear()
 
-    def test_unchecked_boxes_are_counted_and_deleted_threads_skipped(self):
+    def search_in_box(self, *thread_pages):
+        """Search box 72 for 20 matching threads: VOZ answers for the first ones with these pages or errors, and refuses the others."""
         self.site[FILE_1] = sitemap_file(*((f"loa-hay.{n}", "01") for n in range(100, 120)))
         self.site[FILE_2] = sitemap_file(("x.200", "01"))
         self.update()
         self.site["https://voz.vn/"] = HOME
+        answers = iter(thread_pages)
+
+        def answer(url: str) -> str | None:
+            page = next(answers, None) if "/t/" in url else self.site.get(url)
+            if isinstance(page, Exception):
+                raise page
+            return page
+
         self.fetched.clear()
-        result = self.voz.search("loa", box="72")
+        return self.live(answer).search("loa", box="72")  # type: ignore[arg-type]
+
+    def test_the_number_of_box_lookups_is_limited(self):
+        result = self.search_in_box(*[thread_in_box(47)] * 20)
         self.assertEqual((result["threads"], len(self.fetched)), ([], 1 + MAX_BOX_LOOKUPS))
+        self.assertEqual(result["box_not_checked"], 20 - MAX_BOX_LOOKUPS)
         self.assertIn(f"{20 - MAX_BOX_LOOKUPS} more matching threads", result["note"])
+
+    def test_a_box_that_voz_does_not_show_is_unknown_and_not_another_box(self):
+        deleted = requests.Response()
+        deleted.status_code = 404
+        result = self.search_in_box(requests.HTTPError(response=deleted), requests.ConnectionError(), '<html id="XF"></html>')
+        self.assertEqual((result["threads"], result["box_not_checked"]), ([], 19))  # All but the deleted one.
+        self.assertTrue(result["next_step"].startswith("Some VOZ thread titles match"))
 
 
 if __name__ == "__main__":

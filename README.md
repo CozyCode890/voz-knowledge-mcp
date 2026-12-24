@@ -275,7 +275,7 @@ The test options turn a file opened without `encoding=` into an error; Windows w
 
 A mistake should be caught by the earliest check that can see it:
 
-- **Types** (`voz_knowledge_mcp/models.py`): allowed values, archive rows, posts and crawl results. MCP tool schemas and CLI choices are built from the same types.
+- **Types** (`voz_knowledge_mcp/models.py`): allowed values, archive rows, posts and crawl results. MCP tool schemas and CLI choices are built from the same types. An unknown value is `None` or left out, never `0` or an empty result, so that "VOZ did not say" cannot pass for "there is none".
 - **Lint** (`pyproject.toml`): code patterns that have already caused a bug here. Add a new one under `banned-api`, with a message saying what to use instead.
 - **Tests** (`tests/`): behaviour, including the top-level fields of the other tool results. Shared set-up is in `tests/support.py`.
 

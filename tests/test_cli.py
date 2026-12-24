@@ -28,10 +28,11 @@ class CliTest(ArchiveTestCase):
             self.assertIn("https://voz.vn/search/search?keywords=pin", self.run_cli("search", "pin"))
 
     def test_search_uses_the_index_that_update_index_built(self):
+        item = "<title>Pin</title><link>https://voz.vn/t/pin.13/</link><pubDate>Thu, 24 Dec 2026 07:08:02 +0000</pubDate><guid>urn:xenforo:thread:13</guid>"
         site = {
-            "https://voz.vn/f/-/index.rss?order=post_date": "<rss></rss>",
+            "https://voz.vn/f/-/index.rss?order=post_date": f"<rss><item>{item}</item></rss>",
             "https://voz.vn/sitemap.xml": "<sitemap><loc>https://voz.vn/sitemap-1.xml</loc><lastmod>1</lastmod></sitemap>",
-            "https://voz.vn/sitemap-1.xml": "<urlset><url><loc>https://voz.vn/t/laptop-chai-pin.12/</loc></url></urlset>",
+            "https://voz.vn/sitemap-1.xml": "<urlset><url><loc>https://voz.vn/t/laptop-chai-pin.12/</loc><lastmod>2026-12-23T00:00:00+00:00</lastmod></url></urlset>",
         }
         with (
             patch("voz_knowledge_mcp.crawler.VozCrawler._fetch", side_effect=lambda _session, url: site[url]),

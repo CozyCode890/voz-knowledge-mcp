@@ -150,9 +150,31 @@ class ListingRow(TypedDict):
 class IndexedThread(TypedDict):
     title: str
     url: str
-    last_post_at: int  # Seconds since 1970.
+    last_post_at: int | None  # Seconds since 1970. None if VOZ did not say, or in a way that could not be read.
     box_id: str  # "" until VOZ has shown which box the thread is in.
     box: str
+
+
+class TitleMatchExtras(TypedDict, total=False):
+    last_post_at: str  # A date in Vietnam. Left out when it is unknown.
+    box: str
+
+
+class TitleMatch(TitleMatchExtras):
+    title: str
+    url: str
+
+
+class UncheckedMatches(TypedDict, total=False):
+    box_not_checked: int  # Matching threads that may or may not be in the box asked for.
+
+
+class TitleMatches(UncheckedMatches):
+    """What the title index answers. Without an index there is none of this: that is not the same as no match."""
+
+    needs_search: bool
+    titles_matching: int
+    threads: list[TitleMatch]
 
 
 class PostExtras(TypedDict, total=False):

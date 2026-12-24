@@ -9,7 +9,7 @@ from datetime import datetime
 from email.utils import parsedate_to_datetime
 from html import unescape
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import requests
 from bs4 import BeautifulSoup
@@ -34,11 +34,14 @@ BOX_ENTRY_RE = re.compile(r"<loc>(https://voz\.vn/f/([^/<]+)\.(\d+)/)</loc>")
 BOX_LINK_RE = re.compile(r"/f/(?:[^/]*\.)?(\d+)/")
 FEED_ITEM_RE = re.compile(r"<item>(.*?)</item>", re.S)
 
+# A key that was never saved reads as 0, so a misspelt one would go unnoticed without this list.
+MetaKey = Literal["updated_at", "covered_to", "next_check", "next_sitemap", "lease"]
+
 
 class IndexRow(NamedTuple):
     id: int
     slug: str
-    last_post_at: int  # Seconds since 1970.
+    last_post_at: int | None  # Seconds since 1970. None if unknown.
     title: str = ""  # With accents. The sitemap has only slugs, so most threads have none.
     box_id: str = ""
     box: str = ""
@@ -49,11 +52,11 @@ def slug_words(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", plain(text))
 
 
-def _seconds(value: str) -> int:
+def _seconds(value: str) -> int | None:
     try:
         return int(datetime.strptime(value, "%Y-%m-%dT%H:%M:%S%z").timestamp())
     except ValueError:
-        return 0
+        return None
 
 
 def _slug(url: str) -> str:
@@ -63,11 +66,14 @@ def _slug(url: str) -> str:
 def parse_sitemap(xml: str) -> list[IndexRow]:
     if "</urlset>" not in xml:  # A download cut short would make the threads after the cut look deleted.
         raise VozCrawlerError("VOZ sent an incomplete sitemap file.")
-    return [IndexRow(int(number), slug, _seconds(changed)) for slug, number, changed in THREAD_ENTRY_RE.findall(xml)]
+    rows = [IndexRow(int(number), slug, _seconds(changed)) for slug, number, changed in THREAD_ENTRY_RE.findall(xml)]
+    if f"<loc>{BASE_URL}/t/" in xml and not any(row.last_post_at for row in rows):
+        raise VozCrawlerError("VOZ changed the format of its sitemap: no thread in it could be read with its date.")
+    return rows
 
 
 def parse_feed(xml: str) -> list[IndexRow]:
-    """Read the threads of a VOZ RSS feed."""
+    """Read the threads of a VOZ RSS feed. There are always some."""
     rows = []
     for item in FEED_ITEM_RE.findall(xml):
         number = re.search(r"urn:xenforo:thread:(\d+)", item)
@@ -84,6 +90,8 @@ def parse_feed(xml: str) -> list[IndexRow]:
                     box=box.group(2) if box else "",
                 )
             )
+    if not rows:  # Taken as "nothing new", this would leave an old index that calls itself up to date.
+        raise VozCrawlerError("VOZ sent a feed of new threads that could not be read.")
     return rows
 
 
@@ -129,13 +137,9 @@ class TitleIndex:
     # -- searching ------------------------------------------------------------------------------
 
     @property
-    def ready(self) -> bool:
-        """False until the whole sitemap was read once: half an index would pass off missing threads as no result."""
-        return self._meta("complete") == 1
-
-    @property
-    def updated_at(self) -> int:
-        return self._meta("updated_at")
+    def updated_at(self) -> int | None:
+        """None until the whole sitemap was read once: do not search before, or missing threads would pass for no result."""
+        return self._meta("updated_at") or None
 
     def search(self, queries: Iterable[str], sort: SearchSort = "relevance", newer_than: int = 0, limit: int = 20) -> tuple[int, list[IndexedThread]]:
         """Count the threads whose title holds every word of at least one query, and return the best of them."""
@@ -157,7 +161,7 @@ class TitleIndex:
             {
                 "title": row["title"] or row["words"],
                 "url": f"{BASE_URL}/t/{row['slug']}.{row['id']}/" if row["slug"] else f"{BASE_URL}/t/{row['id']}/",
-                "last_post_at": row["last_post_at"],
+                "last_post_at": row["last_post_at"] or None,
                 "box_id": row["box_id"],
                 "box": row["box"],
             }
@@ -205,11 +209,11 @@ class TitleIndex:
         try:
             newest = parse_feed(fetch(NEW_THREADS_URL))
             self._save(newest)
-            if not self.ready or time.time() >= self._meta("next_sitemap"):
+            if self.updated_at is None or time.time() >= self._meta("next_sitemap"):
                 self._read_sitemap(fetch, report)
-            if newest and min(row.id for row in newest) > self._meta("covered_to"):  # More new threads than the feed holds.
+            if min(row.id for row in newest) > self._meta("covered_to"):  # More new threads than the feed holds.
                 self._read_new_threads(fetch, report)
-            self._raise_meta("covered_to", max((row.id for row in newest), default=0))
+            self._raise_meta("covered_to", max(row.id for row in newest))
             now = int(time.time())
             self._set_meta("updated_at", now)
             self._set_meta("next_check", now + NEW_THREADS_SECONDS)
@@ -236,9 +240,10 @@ class TitleIndex:
             boxes = [(box_id, address) for address, slug, box_id in BOX_ENTRY_RE.findall(xml) if slug != f"f{box_id}"]
             self._save(rows, whole_range=True, boxes=boxes, sitemap=(url, version))
             self._raise_meta("covered_to", max((row.id for row in rows), default=0))
+        if not self._meta("covered_to"):
+            raise VozCrawlerError("The VOZ sitemap names no threads.")
         now = int(time.time())
-        self._set_meta("updated_at", now)  # Before "complete": from then on, searches show this date.
-        self._set_meta("complete", 1)
+        self._set_meta("updated_at", now)  # Searches use the index from here on.
         self._set_meta("next_sitemap", now + SITEMAP_SECONDS)
 
     def _read_new_threads(self, fetch: Callable[[str], str], report: Callable[[str], None]) -> None:
@@ -280,7 +285,7 @@ class TitleIndex:
                 WHERE excluded.slug <> threads.slug OR excluded.last_post_at > threads.last_post_at
                     OR (excluded.title <> '' AND excluded.title <> threads.title) OR (excluded.box_id <> '' AND excluded.box_id <> threads.box_id)
                 """,
-                [(row.id, row.slug, " ".join(slug_words(row.slug)), row.last_post_at, row.title, row.box_id, row.box) for row in rows],
+                [(row.id, row.slug, " ".join(slug_words(row.slug)), row.last_post_at or 0, row.title, row.box_id, row.box) for row in rows],
             )
             conn.executemany("INSERT INTO boxes(id, url) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET url=excluded.url", list(boxes))
             if sitemap:
@@ -298,14 +303,14 @@ class TitleIndex:
             )
             return taken.rowcount == 1
 
-    def _meta(self, key: str) -> int:
+    def _meta(self, key: MetaKey) -> int:
         with connect(self.db_path) as conn:
             row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return int(row["value"]) if row else 0
 
-    def _set_meta(self, key: str, value: int) -> None:
+    def _set_meta(self, key: MetaKey, value: int) -> None:
         with connect(self.db_path) as conn:
             conn.execute("INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
-    def _raise_meta(self, key: str, value: int) -> None:
+    def _raise_meta(self, key: MetaKey, value: int) -> None:
         self._set_meta(key, max(self._meta(key), value))
