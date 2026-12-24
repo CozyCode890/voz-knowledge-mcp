@@ -147,6 +147,14 @@ class ListingRow(TypedDict):
     last_post_at: str
 
 
+class IndexedThread(TypedDict):
+    title: str
+    url: str
+    last_post_at: int  # Seconds since 1970.
+    box_id: str  # "" until VOZ has shown which box the thread is in.
+    box: str
+
+
 class PostExtras(TypedDict, total=False):
     replying_to: str
     links: list[str]

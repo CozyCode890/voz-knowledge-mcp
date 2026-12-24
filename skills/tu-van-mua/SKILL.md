@@ -14,8 +14,8 @@ Lấy món đồ, tầm giá và mục đích dùng từ câu hỏi. Thiếu th�
 
 ## 2. Tìm ý kiến
 
-1. `search_voz` với tên món đồ, 2-4 từ khoá. Dùng tên người ta hay gõ ("Latitude 5430"), không dùng cả câu.
-2. Làm đúng theo `next_step` trong kết quả để lấy link thread.
+1. `search_voz` với tên món đồ, 2-4 từ khoá. Dùng tên người ta hay gõ ("Latitude 5430"), không dùng cả câu. Đưa tên gọi khác vào `variants` ("Dell 5430", "Lati 5430").
+2. Chọn link trong `threads`. Không có thread nào hợp thì mới tìm trong nội dung bài, đúng theo `next_step`.
 3. Tìm thêm một lượt với tên món đồ và "lỗi" hoặc "pin", tuỳ thứ hay hỏng của loại đồ đó.
 4. So sánh hai món: tìm riêng từng món, rồi tìm cả hai tên cùng lúc.
 5. `ask_voz` với các link tốt nhất, `max_threads` tối đa 6. Ưu tiên thread có người đã dùng thật, bỏ tin rao bán ở bước này.
@@ -49,7 +49,7 @@ Viết bằng ngôn ngữ của người hỏi, theo thứ tự này. Mục nào
 5. **Giá rao trên VOZ:** khoảng giá, số tin, tháng.
 6. **Kiểm tra khi mua:** rút từ các lỗi ở trên.
 7. **Lựa chọn thay thế** được nhắc trong thread.
-8. Dòng cuối: số thread, số bài đã đọc, và cách tìm (Chrome hay web search).
+8. Dòng cuối: số thread, số bài đã đọc, và cách tìm (chỉ mục tiêu đề, Chrome hay web search).
 
 ## Lưu ý
 

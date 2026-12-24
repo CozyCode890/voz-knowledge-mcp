@@ -1,13 +1,26 @@
 import json
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast
 
 from .knowledge import classify_topics, compact_post
 from .models import ArchiveSource, AssetRow, FoundPost, JsonDict, ParsedPost, PostRow, ThreadPage, ThreadRow
+
+
+@contextmanager
+def connect(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """Open an SQLite file for one transaction, then close it."""
+    # sqlite3's own context manager commits but never closes, which locks the file on Windows.
+    conn = sqlite3.connect(db_path, timeout=30)  # noqa: TID251 - closed below.
+    conn.row_factory = sqlite3.Row
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 class ArchiveStore:
@@ -167,16 +180,8 @@ class ArchiveStore:
                 (thread_url, post.post_id, "image", url, "found", crawled_at),
             )
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        # sqlite3's own context manager commits but never closes, which locks the file on Windows.
-        conn = sqlite3.connect(self.db_path)  # noqa: TID251 - closed below.
-        conn.row_factory = sqlite3.Row
-        try:
-            with conn:
-                yield conn
-        finally:
-            conn.close()
+    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        return connect(self.db_path)
 
     def _init_schema(self) -> None:
         with self._connect() as conn:

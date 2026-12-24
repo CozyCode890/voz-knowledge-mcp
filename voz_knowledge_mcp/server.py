@@ -51,7 +51,7 @@ def _crawler() -> VozCrawler:
 
 
 def _live() -> LiveVoz:
-    return LiveVoz(_crawler())
+    return LiveVoz(_crawler(), keep_index_fresh=True)
 
 
 @tool
@@ -60,7 +60,7 @@ def ask_voz(query: str = "", urls: list[str] | None = None, box: str | None = No
 
     urls: VOZ thread links, found as search_voz explains. Keep a /post-N or /page-N ending: that page is read too.
     max_threads: how many different threads to read, 6 at most.
-    query, box: without urls, this returns the same search steps as search_voz.
+    query, box: without urls, this returns the same result as search_voz.
     Answer in the format described by answer_format in the result.
     """
     return _live().ask(query, urls=urls, box=box, max_threads=max_threads)
@@ -73,20 +73,25 @@ def search_voz(
     sort: SearchSort = "relevance",
     newer_than_days: PositiveInt | None = None,
     title_only: bool = False,
+    variants: list[str] | None = None,
 ) -> JsonDict:
-    """Prepare a VOZ search for you to run: open search_url in Claude in Chrome, loading its tools first if they are deferred.
+    """Find VOZ threads by title, in a local index of every public thread. Pick from threads in the result, then call ask_voz.
 
-    Do not use the app's built-in browser (Claude_Browser tools): VOZ blocks it.
+    Always send variants: titles are all it searches, so one wording misses most threads.
+    Example: query="laptop chai pin", variants=["laptop phồng pin", "thay pin laptop", "pin laptop tụt"].
 
+    Only if the titles do not lead to an answer, search inside the posts as next_step explains: open search_url in Claude in Chrome,
+    loading its tools first if they are deferred. Do not use the app's built-in browser (Claude_Browser tools): VOZ blocks it.
     fallback_web_query is for web search, only when Chrome is unavailable or VOZ blocks the page.
 
-    query: 2-4 keywords, not a full sentence. VOZ requires every word to match, so drop filler words.
+    query: 2-4 keywords, not a full sentence. Every word must match, so drop filler words. Accents do not matter.
+    variants: other keywords for the same thing: synonyms, slang, abbreviations, English. A thread that matches any one of them is found.
     box: optional forum name, e.g. "Android" or "GPU & Màn hình". Usually leave it out; "Điện thoại di động" and other
     buy/sell boxes contain sale listings, not opinions.
-    box, sort, newer_than_days and title_only apply only to search_url; after a web search, apply them yourself.
-    Follow next_step in the result: this tool does not return threads itself.
+    sort, newer_than_days: by the thread's newest post.
+    title_only: applies only to search_url. After a web search, apply every filter yourself.
     """
-    return _live().search(query, box=box, sort=sort, newer_than_days=newer_than_days, title_only=title_only)
+    return _live().search(query, box=box, sort=sort, newer_than_days=newer_than_days, title_only=title_only, variants=variants)
 
 
 @tool
@@ -184,9 +189,10 @@ def build_server(auth: AuthSettings | None = None, auth_server_provider: OwnerAu
         auth_server_provider=auth_server_provider,
         instructions=(
             "Reads the VOZ forum (voz.vn). For any question about what VOZ users think or say, the user does not need to "
-            "supply a URL: call search_voz and follow its next_step to find threads, always trying "
+            "supply a URL: call search_voz with several wordings, which finds threads by title, then call ask_voz with the best links. "
+            "Only if the titles do not lead to an answer, follow next_step to search inside posts: try "
             "Claude in Chrome first (load its tools if they are deferred), never the app's built-in browser, which VOZ blocks, "
-            "and web search only if that fails, then call ask_voz with the links. Use hot_threads for what is being discussed now, "
+            "and web search only if that fails. Use hot_threads for what is being discussed now, "
             "and read_voz_pages for in-depth research. "
             f"This server has a skill for each of these jobs: {', '.join(SKILL_DESCRIPTIONS)}. When a request matches one, load it before "
             "calling other tools: as a skill if your client lists it, otherwise with read_skill. "

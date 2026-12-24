@@ -64,12 +64,15 @@ def main() -> None:
     ask.add_argument("urls", nargs="+", metavar="url")
     ask.add_argument("--max-threads", type=positive_int, default=3)
 
-    live = sub.add_parser("search", help="print the VOZ search link and web query for some keywords")
+    live = sub.add_parser("search", help="find threads by title, and print the link to search inside posts")
     live.add_argument("query")
     live.add_argument("--box")
     live.add_argument("--sort", default="relevance", choices=get_args(SearchSort))
     live.add_argument("--newer-than-days", type=positive_int)
     live.add_argument("--title-only", action="store_true")
+    live.add_argument("--variant", action="append", help="other keywords for the same thing; can be repeated")
+
+    sub.add_parser("update-index", help="download the list of thread titles that search uses (about 3 minutes the first time)")
 
     hot = sub.add_parser("hot", help="list the most active threads right now")
     hot.add_argument("--box")
@@ -92,7 +95,12 @@ def main() -> None:
             sort=args.sort,
             newer_than_days=args.newer_than_days,
             title_only=args.title_only,
+            variants=args.variant,
         )
+    elif args.command == "update-index":
+        voz = LiveVoz(crawler)
+        updated = voz.index.update(voz._get, report=lambda message: print(message, file=sys.stderr))
+        result = {"ok": updated} if updated else {"ok": False, "error": "Another VOZ server is updating the index now."}
     elif args.command == "hot":
         result = LiveVoz(crawler).hot(box=args.box, topic=args.topic, limit=args.limit)
     elif args.command == "read-pages":
