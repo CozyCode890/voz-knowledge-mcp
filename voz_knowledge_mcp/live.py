@@ -1,6 +1,6 @@
 """Live VOZ access: keyword search, active threads, and partial or chunked thread reading."""
 
-import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -11,12 +11,13 @@ import time
 import unicodedata
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, ClassVar, Protocol, TypedDict
-from urllib.parse import urlencode, urljoin
+from typing import TYPE_CHECKING, ClassVar, Protocol, TypedDict, TypeVar
+from urllib.parse import urlencode, urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup, Tag
 
+from .browser_cdp import BrowserUnavailable
 from .crawler import VozCrawler, VozCrawlerError
 from .models import JsonDict, ListingRow, ParsedPost, PostView, SampledThread, SearchSort, SearchThread, ThreadPage
 from .parser import attribute
@@ -32,8 +33,14 @@ RESULT_CHARS = 36_000
 # Buy/sell boxes hold listings rather than opinions, so questions read them last.
 TRADE_BOX_IDS = {"68", "72", "76", "77", "78", "79", "80", "81", "82"}
 CHUNK_SECONDS = 40
-CLICK_SOLVE_SECONDS = 20
-AUTO_PASS_SECONDS = 5  # Cloudflare often lets the browser through by itself.
+AUTO_PASS_SECONDS = 10  # Cloudflare usually lets CloakBrowser through by itself within 4 to 7 seconds.
+CLICK_SECONDS = 20  # How long to look for a checkbox and click it before asking the user.
+MAX_CLICKS = 2  # A click made before the checkbox is ready does nothing.
+CLICK_PAUSE_SECONDS = 6
+CHECKBOX_OFFSET = 28  # From the left edge of Cloudflare's box to the middle of its checkbox.
+MAX_RELOADS = 3  # Passing a check should let the next load through; this stops an endless loop when it does not.
+LOGIN_SECONDS = 150
+COOLDOWN_SECONDS = 180
 THREAD_RE = re.compile(r"^(?:https?://(?:www\.)?voz\.vn)?/t/((?:[^/?#]+\.)?\d+)(?=[/?#]|$)")
 POST_RE = re.compile(r"/post-(\d+)")
 # Posts made only of these words are bumps or thanks. Short opinions such as "đừng mua" must survive.
@@ -42,6 +49,7 @@ FILLER_RE = re.compile(
 )
 # MCP servers run tools in parallel threads, but there is one browser window.
 _browser_lock = threading.Lock()
+T = TypeVar("T")
 ANSWER_FORMAT = (
     "Answer in the user's language: a short conclusion first, then opinions for and opinions against, each with the "
     "post date and its link. End with how many threads and posts were read and the source. Only state what the posts "
@@ -51,6 +59,14 @@ ANSWER_FORMAT = (
 
 class VerificationNeeded(RuntimeError):
     """VOZ search could not be opened without the user."""
+
+
+class VozError(VerificationNeeded):
+    """VOZ opened, but answered with its own error page."""
+
+
+class UserAway(VerificationNeeded):
+    """The user was asked to pass a check or log in, and nobody did."""
 
 
 class PageSource(Protocol):
@@ -178,26 +194,24 @@ def page_state(html: str) -> str:
     return "login" if template.startswith("login") else "error" if template == "error" else "ready"
 
 
-async def _click_solve_async(endpoint: str, url: str) -> bool:
-    """Click-solve VOZ's Cloudflare check on the already-open tab, via a second CDP connection.
+def is_logged_in(html: str) -> bool:
+    return attribute(BeautifulSoup(html, "html.parser").select_one("html#XF"), "data-logged-in") == "true"
 
-    playwright-captcha is async-only while BrowserSession drives sync Playwright, so this runs on its
-    own event loop in a worker thread (see BrowserSession._try_click_solve) and acts on the same tab
-    the sync session opened. Exiting async_playwright only disconnects this client; the browser stays up.
-    """
-    from playwright.async_api import async_playwright
-    from playwright_captcha import CaptchaType, ClickSolver, FrameworkType
 
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.connect_over_cdp(endpoint, timeout=10_000)
-        for page in (p for ctx in browser.contexts for p in ctx.pages if p.url == url):
-            if "_cf_chl_opt" in await page.content():
-                break
-        else:  # Never touch a tab that is not blocked.
-            return False
-        async with ClickSolver(framework=FrameworkType.PLAYWRIGHT, page=page, max_attempts=1, attempt_delay=1) as solver:
-            await solver.solve_captcha(captcha_container=page, captcha_type=CaptchaType.CLOUDFLARE_INTERSTITIAL)
-    return True
+def click_check(page: "Page") -> bool:
+    """Move the mouse to Cloudflare's checkbox and click it like a person. Returns False when there is no checkbox."""
+    from cloakbrowser.human import patch_page, resolve_config
+
+    for frame in page.frames:
+        if urlsplit(frame.url).hostname != "challenges.cloudflare.com":
+            continue
+        box = frame.frame_element().bounding_box()
+        if box and box["width"] and box["height"]:
+            if not hasattr(page, "_original"):  # Set by patch_page, which must run once per tab.
+                patch_page(page, resolve_config("default", None))
+            page.mouse.click(box["x"] + CHECKBOX_OFFSET, box["y"] + box["height"] / 2)
+            return True
+    return False
 
 
 def heat(row: ListingRow, now: datetime) -> float:
@@ -215,10 +229,10 @@ def heat(row: ListingRow, now: datetime) -> float:
 
 
 class BrowserSession:
-    """Opens VOZ pages in the dedicated browser window, waiting while the user passes a check there."""
+    """Opens VOZ pages in the dedicated browser: passes Cloudflare's check by itself, or waits for the user to."""
 
-    # When and why the user was last waited for in vain, shared by every session because the window is.
-    _last_block: ClassVar[tuple[float, str]] = (0.0, "")
+    # Until when, and why, pages are refused without trying. Shared by every session because the window is.
+    _pause: ClassVar[tuple[float, str]] = (0.0, "")
 
     def __init__(self, crawler: VozCrawler, wait_seconds: float | None = None) -> None:
         self.crawler = crawler
@@ -227,31 +241,39 @@ class BrowserSession:
     def fetch(self, url: str) -> str:
         requested = time.monotonic()
         with _browser_lock:
-            blocked_at, reason = BrowserSession._last_block
-            if blocked_at > requested:  # The call ahead of this one just waited for the user in vain.
+            until, reason = BrowserSession._pause
+            if until > requested:
                 raise VerificationNeeded(reason)
-            try:
-                return self._fetch(url)
-            except VerificationNeeded as exc:
-                BrowserSession._last_block = (time.monotonic(), str(exc))
-                raise
+            return self._in_browser(lambda context, error_type: self._open(context, url, error_type))
 
-    def _fetch(self, url: str) -> str:
-        endpoint = self.crawler.cdp_manager.primary_url()
-        if not endpoint:
-            raise VerificationNeeded("Không mở được cửa sổ trình duyệt riêng (cần Chrome, Edge, Brave hoặc Cốc Cốc).")
+    def login(self) -> JsonDict:
+        """Pass VOZ's check, then let the user log in. Also ends the pause after a check nobody passed."""
+        with _browser_lock:
+            return self._in_browser(self._login)
+
+    def _in_browser(self, act: "Callable[[BrowserContext, type[Exception]], T]") -> T:
+        from playwright.sync_api import Error as PlaywrightError
+        from playwright.sync_api import sync_playwright
+
         try:
-            from playwright.sync_api import Error as PlaywrightError
-            from playwright.sync_api import sync_playwright
-        except ImportError as exc:
-            raise VerificationNeeded("Chưa cài thư viện playwright.") from exc
-        try:
+            endpoint = self.crawler.cdp_manager.endpoint()
             with sync_playwright() as playwright:
                 browser = self._connect(playwright, endpoint, PlaywrightError)
-                context = browser.contexts[0] if browser.contexts else browser.new_context()
-                return self._open(context, url, PlaywrightError, endpoint)
-        except PlaywrightError as exc:
-            raise VerificationNeeded(f"Trình duyệt riêng gặp lỗi: {str(exc).splitlines()[0]}") from exc
+                return act(browser.contexts[0] if browser.contexts else browser.new_context(), PlaywrightError)
+        except UserAway as exc:
+            # Trying again at once would make the user wait again and tends to prolong Cloudflare's block.
+            seconds = float(os.environ.get("VOZ_COOLDOWN_SECONDS", COOLDOWN_SECONDS))
+            BrowserSession._pause = (time.monotonic() + seconds, f"{exc} Tạm ngừng mở VOZ bằng trình duyệt {seconds:.0f} giây; gọi login_voz để thử lại ngay.")
+            raise
+        except VerificationNeeded as exc:
+            BrowserSession._pause = (time.monotonic(), str(exc))  # Calls already waiting for the browser fail the same way.
+            raise
+        except (BrowserUnavailable, PlaywrightError) as exc:
+            reason = f"Trình duyệt riêng gặp lỗi: {str(exc).splitlines()[0]}"
+            now = time.monotonic()
+            if BrowserSession._pause[0] <= now:  # A failed login must not end the pause early.
+                BrowserSession._pause = (now, reason)
+            raise VerificationNeeded(reason) from exc
 
     def _connect(self, playwright: "Playwright", endpoint: str, error_type: type[Exception]) -> "Browser":
         deadline = time.monotonic() + 10
@@ -263,68 +285,104 @@ class BrowserSession:
                     raise
                 time.sleep(0.5)
 
-    def _captcha_mode(self) -> str:
-        return os.environ.get("VOZ_CAPTCHA_SOLVER", "").strip().lower()
+    def _clicking_enabled(self) -> bool:
+        return os.environ.get("VOZ_CAPTCHA_SOLVER", "click").strip().lower() == "click"
 
-    def _try_click_solve(self, endpoint: str, url: str) -> bool:
-        """Best-effort one-shot click solve; failure just falls back to waiting for the user."""
-        outcome: dict[str, bool] = {}
+    def _try_click(self, page: "Page", error_type: type[Exception]) -> bool:
+        try:
+            return click_check(page)
+        except error_type as exc:  # The check moved on or finished meanwhile; the page is read again right after.
+            logging.getLogger(__name__).warning("Click on the Cloudflare check failed: %s", str(exc).splitlines()[0])
+            return False
 
-        def run() -> None:
-            try:
-                outcome["ok"] = asyncio.run(asyncio.wait_for(_click_solve_async(endpoint, url), CLICK_SOLVE_SECONDS))
-            except Exception as exc:  # noqa: BLE001 - Solver not installed, CDP refused, challenge unsolved: keep waiting.
-                logging.getLogger(__name__).warning("Click solver failed: %s: %s", type(exc).__name__, exc)
-
-        worker = threading.Thread(target=run, daemon=True)
-        worker.start()
-        worker.join(timeout=CLICK_SOLVE_SECONDS + 10)  # Extra time to disconnect.
-        return not worker.is_alive() and outcome.get("ok", False)
-
-    def _open(self, context: "BrowserContext", url: str, error_type: type[Exception], endpoint: str = "") -> str:
-        page = context.new_page()  # Never an open tab: another server may be waiting in it.
-        shown = False
+    def _open(self, context: "BrowserContext", url: str, error_type: type[Exception]) -> str:
+        manager = self.crawler.cdp_manager
+        page = context.new_page()  # Never an open tab: it may belong to another server, or to a user who is logging in.
+        state = "challenge"
+        shown = asked = False
+        clicks, next_click, reloads = 0, 0.0, 0
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=self.crawler.timeout_seconds * 1000)
-            deadline = time.monotonic() + self.wait_seconds
-            asked = False
-            tried_solver = False
             blocked_since = time.monotonic()
+            deadline = blocked_since + self.wait_seconds
             while True:
                 html = self._html(page, error_type)
                 state = page_state(html)
                 if state in ("ready", "error"):
                     if asked:  # Passing a check can land on another page, so load the requested one again.
+                        if reloads >= MAX_RELOADS:
+                            raise UserAway("VOZ liên tục bắt xác minh lại.")
+                        reloads += 1
                         page.goto(url, wait_until="domcontentloaded", timeout=self.crawler.timeout_seconds * 1000)
                         asked = False
                         continue
                     if state == "error":
                         message = _text(BeautifulSoup(html, "html.parser").select_one(".p-body-pageContent .blockMessage"))
-                        raise VerificationNeeded(f"VOZ báo lỗi: {message or 'không rõ nguyên nhân'}")
+                        raise VozError(f"VOZ báo lỗi: {message or 'không rõ nguyên nhân'}")
                     return html
+                now = time.monotonic()
                 if not asked:
                     page.bring_to_front()
                     asked = True
-                    blocked_since = time.monotonic()
-                waited = time.monotonic() - blocked_since >= min(AUTO_PASS_SECONDS, self.wait_seconds)
-                if waited and "_cf_chl_opt" in html and self._captcha_mode() == "click" and not tried_solver and endpoint:
-                    tried_solver = True
-                    self._try_click_solve(endpoint, page.url)
-                    deadline = time.monotonic() + self.wait_seconds  # The user still gets the full wait.
-                    continue
+                    blocked_since = now
+                blocked = now - blocked_since
+                waited = blocked >= AUTO_PASS_SECONDS
+                if waited and not shown and "_cf_chl_opt" in html and self._clicking_enabled() and blocked < AUTO_PASS_SECONDS + CLICK_SECONDS:
+                    if now >= next_click and clicks < MAX_CLICKS and self._try_click(page, error_type):
+                        clicks += 1
+                        next_click = time.monotonic() + CLICK_PAUSE_SECONDS
+                    if clicks < MAX_CLICKS or now < next_click:
+                        page.wait_for_timeout(1000)
+                        continue
                 if not shown and (waited or state == "login"):
                     shown = True
-                    self.crawler.cdp_manager.reveal(endpoint)
+                    manager.reveal()
                     deadline = time.monotonic() + self.wait_seconds  # Counted from when the user can see the window.
-                if time.monotonic() >= deadline:
+                if shown and time.monotonic() >= deadline:
                     break
                 page.wait_for_timeout(1000)
             what = "đăng nhập" if state == "login" else "bấm xác minh"
-            raise VerificationNeeded(f"VOZ đang chờ bạn {what} trong cửa sổ trình duyệt riêng (đã chờ {self.wait_seconds:.0f} giây).")
+            raise UserAway(f"VOZ đang chờ bạn {what} trong cửa sổ trình duyệt riêng (đã chờ {self.wait_seconds:.0f} giây).")
         finally:
             if shown:
-                self.crawler.cdp_manager.conceal(endpoint)
+                manager.conceal()
             page.close()
+
+    def _login(self, context: "BrowserContext", error_type: type[Exception]) -> JsonDict:
+        manager = self.crawler.cdp_manager
+        with contextlib.suppress(VozError):  # Its own error page also shows that VOZ opens.
+            self._open(context, f"{BASE_URL}/search/search?keywords=voz&search_type=post", error_type)
+        BrowserSession._pause = (0.0, "")  # VOZ opens again.
+        page = context.new_page()
+        shown = handed_over = False
+        deadline = time.monotonic() + LOGIN_SECONDS
+        try:
+            page.goto(f"{BASE_URL}/login/", wait_until="domcontentloaded", timeout=self.crawler.timeout_seconds * 1000)
+            while not is_logged_in(self._html(page, error_type)):
+                if not shown:
+                    shown = True
+                    page.bring_to_front()
+                    manager.reveal()
+                if time.monotonic() >= deadline:
+                    handed_over = True
+                    manager.hand_to_user()  # Never hide the window from someone who is still typing.
+                    return {
+                        "ok": False,
+                        "voz_open": True,
+                        "logged_in": False,
+                        "next_step": (
+                            "VOZ opens again, so search and public threads work now without a login. Only if the user needs "
+                            "members-only content: ask them to finish logging in, then close the browser window."
+                        ),
+                    }
+                page.wait_for_timeout(1000)
+            return {"ok": True, "voz_open": True, "logged_in": True}
+        finally:
+            if not handed_over:
+                if shown:
+                    manager.conceal()
+                with contextlib.suppress(error_type):
+                    page.close()
 
     def _html(self, page: "Page", error_type: type[Exception]) -> str:
         try:
@@ -339,6 +397,9 @@ class LiveVoz:
         self.browser = browser or BrowserSession(crawler)
         self.http = requests.Session()
         self._last_request = 0.0
+
+    def login(self) -> JsonDict:
+        return BrowserSession(self.crawler).login()
 
     # -- search ---------------------------------------------------------------------------------
 

@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 from tests.support import FIXTURE, SAMPLE_URL, CrawlerTestCase, sample_page, sample_post
 from voz_knowledge_mcp.crawler import VozCrawlerError
+from voz_knowledge_mcp.live import VerificationNeeded
 from voz_knowledge_mcp.models import SourceMode, ThreadPage
 
 
@@ -53,38 +54,17 @@ class PublicFetchTest(CrawlerTestCase):
 
 
 class BrowserCrawlTest(CrawlerTestCase):
-    def test_cdp_urls_preserve_priority(self):
-        # Written out on purpose: these names and their order are documented in the README.
-        browsers = ["CHROME", "BRAVE", "EDGE", "CHROMIUM", "ARC", "VIVALDI", "OPERA", "COCCOC"]
-        listed = ["http://127.0.0.1:9322", "http://127.0.0.1:9324"]
-        per_browser = {f"VOZ_{name}_CDP_URL": f"http://127.0.0.1:{9400 + n}" for n, name in enumerate(browsers)}
-        env = {**per_browser, "VOZ_BROWSER_CDP_URLS": ", ".join(listed), "VOZ_BROWSER_CDP_URL": "http://127.0.0.1:9500"}
-        env["VOZ_BRAVE_CDP_URL"] = listed[0]  # A duplicate keeps its first place.
-        others = [url for name, url in per_browser.items() if name != "VOZ_BRAVE_CDP_URL"]
+    def test_pages_go_through_the_session_that_passes_checks(self):
+        html = FIXTURE.read_text(encoding="utf-8")
+        with patch("voz_knowledge_mcp.live.BrowserSession.fetch", return_value=html) as fetch:
+            pages = self.crawler._crawl_with_mode(SAMPLE_URL, "browser", None)
+        self.assertEqual([call.args[0] for call in fetch.call_args_list], [SAMPLE_URL, f"{SAMPLE_URL}page-2", f"{SAMPLE_URL}page-3"])
+        self.assertTrue(all(page.posts for page in pages))
 
-        with patch.dict("os.environ", env, clear=True), patch.object(self.crawler.cdp_manager, "_is_installed", return_value=False):
-            self.assertEqual(self.crawler._browser_cdp_urls(), [*listed, *others, "http://127.0.0.1:9500"])
-
-    def test_browser_read_does_not_wait_for_network_idle(self):
-        # VOZ pages keep loading ads and never go idle, so that wait always timed out.
-        playwright, context = MagicMock(), MagicMock()
-        playwright.chromium.connect_over_cdp.return_value.contexts = [context]
-        page = context.new_page.return_value
-        page.content.return_value = FIXTURE.read_text(encoding="utf-8")
-
-        self.crawler._crawl_browser_url(playwright, "http://127.0.0.1:1", SAMPLE_URL, None)
-
-        self.assertEqual([call.kwargs["wait_until"] for call in page.goto.call_args_list], ["domcontentloaded"] * 3)
-
-    def test_crawler_launches_one_browser_not_all(self):
-        manager = self.crawler.cdp_manager
-        with (
-            patch.dict("os.environ", {"VOZ_BROWSER_CDP_LAUNCH_WAIT": "0"}, clear=True),
-            patch.object(manager, "_is_installed", return_value=True),
-            patch.object(manager, "_launch", return_value=True) as launch,
-        ):
-            self.assertEqual(len(self.crawler._browser_cdp_urls()), 1)
-        launch.assert_called_once()
+    def test_a_blocked_browser_is_an_ordinary_crawl_error(self):
+        blocked = patch("voz_knowledge_mcp.live.BrowserSession.fetch", side_effect=VerificationNeeded("chờ bạn"))
+        with blocked, self.assertRaisesRegex(VozCrawlerError, "chờ bạn"):
+            self.crawler.read_thread(SAMPLE_URL, mode="browser")
 
 
 if __name__ == "__main__":

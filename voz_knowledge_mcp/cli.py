@@ -87,6 +87,10 @@ def main() -> None:
     pages.add_argument("url")
     pages.add_argument("--start-page", type=positive_int, default=1)
 
+    sub.add_parser("install", help="download CloakBrowser now, so that the first search does not wait for it")
+    sub.add_parser("login", help="open VOZ's login page in the dedicated browser and wait for you to log in")
+    sub.add_parser("doctor", help="show whether CloakBrowser is downloaded and running")
+
     args = parser.parse_args()
     crawler = build_crawler(args)
     result: object
@@ -119,6 +123,12 @@ def main() -> None:
         result = crawler.build_thread_packet(args.url, mode=args.mode, max_posts=args.max_posts)
     elif args.command == "topic-digest":
         result = crawler.topic_digest(args.url, topic=args.topic, mode=args.mode, max_posts=args.max_posts)
+    elif args.command == "install":
+        result = crawler.cdp_manager.install()
+    elif args.command == "login":
+        result = LiveVoz(crawler).login()
+    elif args.command == "doctor":
+        result = crawler.cdp_manager.status()
     else:
         raise SystemExit(f"Unknown command: {args.command}")
     print(json.dumps(result, ensure_ascii=False, indent=2))

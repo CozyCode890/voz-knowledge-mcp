@@ -9,6 +9,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import PositiveInt
 
+from .browser_cdp import BrowserUnavailable
 from .crawler import VozCrawler, VozCrawlerError
 from .live import LiveVoz, VerificationNeeded
 from .models import CrawlFailure, CrawlMode, CrawlResult, FoundPost, JsonDict, SearchSort
@@ -39,7 +40,7 @@ def tool(function: Callable[P, R]) -> Callable[P, R]:
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
         try:
             return function(*args, **kwargs)
-        except (ValueError, VozCrawlerError, VerificationNeeded, requests.RequestException) as exc:
+        except (ValueError, VozCrawlerError, VerificationNeeded, BrowserUnavailable, requests.RequestException) as exc:
             raise ToolError(str(exc)) from exc
 
     # Results stay plain text: a second, structured copy would double their size in the client's context.
@@ -151,9 +152,14 @@ def topic_digest(url: str, topic: str, mode: CrawlMode = "auto", max_posts: Posi
 
 
 @tool
-def setup_browser_cdp() -> JsonDict:
-    """Launch installed Chromium-family browsers with local CDP ports for browser fallback."""
-    return _crawler().cdp_manager.setup()
+def login_voz() -> JsonDict:
+    """Open VOZ's login page in the server's own browser window and wait up to 150 seconds for the user to log in.
+
+    Call it when the user wants to read members-only content, or to retry at once after a VOZ check that nobody passed.
+    voz_open=true in the result means that search works again, even if the user did not log in.
+    Tell the user first that a window will open. Never ask for their password.
+    """
+    return _live().login()
 
 
 def main() -> None:

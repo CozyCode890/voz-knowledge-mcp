@@ -11,7 +11,7 @@ This is a fork of [hbui290/voz-knowledge-mcp](https://github.com/hbui290/voz-kno
 - Search VOZ live by keyword, read the most relevant threads, and return dated, linked posts for an AI agent to answer from.
 - List the threads being discussed most right now, by box or topic.
 - Crawl public VOZ threads and save posts/assets to SQLite.
-- Use logged-in Chromium-family browser fallback when public content is incomplete.
+- Open protected pages in a dedicated [CloakBrowser](https://github.com/CloakHQ/CloakBrowser) window that passes Cloudflare's check by itself, with web search as the fallback.
 - Search archived posts quickly, or group search results by topic.
 - Build full-thread packets for long-form insight writing instead of relying on small search samples.
 - Extract useful links while removing VOZ mechanics such as `goto/post?id=...`.
@@ -32,6 +32,12 @@ On Windows (PowerShell):
 ```powershell
 python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
+```
+
+Download the browser (about 200 MB, once). Otherwise the first search downloads it and may time out in your MCP client:
+
+```bash
+python -m voz_knowledge_mcp.cli install
 ```
 
 Search VOZ live:
@@ -64,7 +70,7 @@ Example MCP config:
 command = "/path/to/voz-knowledge-mcp/.venv/bin/python"
 args = ["-m", "voz_knowledge_mcp.server"]
 cwd = "/path/to/voz-knowledge-mcp"
-tool_timeout_sec = 180  # Live search may wait 60 seconds for you to pass a VOZ check.
+tool_timeout_sec = 300  # login_voz waits up to 150 seconds for you, after passing any VOZ check.
 ```
 
 Use the Python executable from your virtual environment when possible. If your MCP client launches commands through a shell, the same command is:
@@ -111,7 +117,7 @@ Companion Codex skill for agents: `skills/voz-knowledge/SKILL.md`.
 | `crawl_threads(urls, mode="auto", max_pages=None)` | Archive several threads. |
 | `build_thread_packet(url, mode="auto", max_posts=None)` | Build a clean full-thread packet for insight synthesis. |
 | `topic_digest(url, topic, mode="auto", max_posts=200)` | Digest one topic from the full thread. |
-| `setup_browser_cdp()` | Prepare local browser fallback endpoints. |
+| `login_voz()` | Log in to VOZ in the server's browser window, or retry at once after a check nobody passed. |
 
 ## CLI Examples
 
@@ -122,17 +128,24 @@ python -m voz_knowledge_mcp.cli search-archive "keyword"
 python -m voz_knowledge_mcp.cli search-archive-grouped "affiliate"
 python -m voz_knowledge_mcp.cli build-thread-packet "https://voz.vn/t/example.123/"
 python -m voz_knowledge_mcp.cli topic-digest "https://voz.vn/t/example.123/" "facebook reels"
+python -m voz_knowledge_mcp.cli login
+python -m voz_knowledge_mcp.cli doctor
 ```
 
 ## Live Search
 
-VOZ protects its search page with a Cloudflare check, so keyword search runs in a separate browser window with its own profile under `archive/browser-profiles/`. It never uses your everyday browser profile. The check often passes by itself. When it does not, or when VOZ asks for a login, finish it by hand in that window.
+VOZ protects its search page with a Cloudflare check, so keyword search runs in CloakBrowser, a Chromium build that websites see as a normal browser. It has its own profile under `archive/browser-profiles/cloakbrowser/` and never uses your everyday browser or its profile. A search goes through these steps and stops at the first that works:
 
-On Windows that window stays hidden, with no taskbar button. It appears only when VOZ needs you: at once for a login, or after 5 seconds for a check that has not passed by itself. It hides again when you finish or the wait runs out. The hidden browser closes after 10 minutes without use (`VOZ_BROWSER_IDLE_SECONDS`), and its saved login stays in the profile. Set `VOZ_SHOW_BROWSER=1` to always keep the window visible, for example while debugging. Windows opened by `setup_browser_cdp()` are always visible, and you close them yourself. On macOS, and for browsers you configure through the CDP variables, nothing is hidden or closed.
+1. The check passes by itself, usually within 4 to 7 seconds. VOZ search works without a login.
+2. After 10 seconds, the server moves the mouse to the checkbox and clicks it, at most twice. Set `VOZ_CAPTCHA_SOLVER=off` to skip this step.
+3. The window appears and you have 60 seconds (`VOZ_VERIFY_WAIT_SECONDS`) to pass the check, or to log in if VOZ asks for it.
+4. The tool returns `needs_web_search: true` with a query. The AI client uses its own web search and passes the links back through `ask_voz(urls=[...])`. Results found that way may miss the newest posts.
 
-Optionally, set `VOZ_CAPTCHA_SOLVER=click` to let [playwright-captcha](https://pypi.org/project/playwright-captcha/) try to click the checkbox on Cloudflare's full-page check once, for up to 20 seconds, before falling back to the full manual wait. It is off by default, never handles logins, and only acts when that check has not passed by itself after 5 seconds. Failures are logged as warnings. Click solving works best with stealth browsers (Patchright/Camoufox); with the stock Chromium CDP browser it may still fail, in which case the manual wait applies as before. Only enable it for VOZ access you are permitted to automate.
+After step 4 the server does not open VOZ in the browser for 3 minutes (`VOZ_COOLDOWN_SECONDS`, 0 turns the pause off), because retrying at once tends to prolong Cloudflare's block. Searches go straight to web search meanwhile. `login_voz` retries at once and ends the pause when VOZ opens again, even if you do not log in.
 
-If nobody finishes the check within 60 seconds of the window appearing (`VOZ_VERIFY_WAIT_SECONDS`), the tool returns `needs_web_search: true` with a query. The AI client then uses its own web search and passes the links back through `ask_voz(urls=[...])`. Results found that way may miss the newest posts.
+On Windows the window stays hidden, with no taskbar button, except in step 3 and during `login_voz`. If you have not logged in after 150 seconds, `login_voz` leaves the window open for you to finish, and you close it yourself. The hidden browser closes after 10 minutes without use (`VOZ_BROWSER_IDLE_SECONDS`), and its saved login stays in the profile. Set `VOZ_SHOW_BROWSER=1` to always keep the window visible, for example while debugging. On macOS and Linux the window is always visible, and you close it yourself. Linux needs a display, for example through `xvfb-run`.
+
+Only automate VOZ access that you are permitted to automate.
 
 - `ask_voz` reads each thread's first page, the page of the best match, and the two newest pages. Without a `box`, it reads buy/sell boxes last.
 - VOZ search requires every keyword to match, so 2-4 keywords work best.
@@ -159,54 +172,22 @@ The companion skill includes `references/insight-writing.md` for turning long VO
 
 ## Read Modes
 
-`mode="auto"` reads public content first, then tries browser mode. If a browser returns readable posts, the MCP uses the browser result and stops. If browser fallback fails, it keeps the public baseline when public worked.
+`mode="auto"` reads public content first, then tries browser mode. If the browser returns readable posts, the MCP uses the browser result and stops. If browser fallback fails, it keeps the public baseline when public worked.
 
 `mode="public"` reads only content visible without login.
 
-`mode="browser"` reads through configured or auto-launched Chromium-family browser endpoints.
+`mode="browser"` reads through the dedicated CloakBrowser window, with your VOZ login if you have used `login_voz`.
 
-## Browser Fallback and CDP
+## Browser
 
-Browser mode uses CDP, short for Chrome DevTools Protocol. CDP is a local control port exposed by Chromium-family browsers such as Brave, Chrome, Edge, Chromium, Arc, Vivaldi, Opera, and Coc Coc.
+The browser is [CloakBrowser](https://github.com/CloakHQ/CloakBrowser) 0.6, following the approach of [shopee-mcp](https://github.com/bintangtimurlangit/shopee-mcp). Version 0.7 and later need a license key on every launch; 0.6 does not. A key in `CLOAKBROWSER_LICENSE_KEY` is optional and makes 0.6 download the newer Pro build. Playwright stays below 1.65, which CloakBrowser 0.6 cannot use.
 
-Normal browser windows do not expose CDP. Browser mode uses configured CDP endpoints, or else launches the first installed Chromium-family browser with a local CDP port. You can also run `setup_browser_cdp()` explicitly before crawling.
+- **One browser, shared.** All servers and commands that use the same archive folder share one running browser, so Claude Desktop and Claude Code can search at the same time.
+- **Same identity every time.** The profile keeps one fingerprint, with a Vietnamese locale and timezone to match VOZ. To get a new one, close the browser and delete `.cloakbrowser-seed` in the profile.
+- **Login.** Ask your agent to call `login_voz`, or run `python -m voz_knowledge_mcp.cli login`. Log in once in the window that opens. The server never sees your password.
+- **Problems.** `python -m voz_knowledge_mcp.cli doctor` shows whether the browser is downloaded and running.
 
-Use `127.0.0.1` endpoints only. Do not expose CDP to a public network, because anything that can reach that port can control that browser session.
-
-Automatic launch works on macOS and Windows, and uses dedicated local browser profiles under `archive/browser-profiles/`. Log into VOZ once in the launched profile if browser fallback needs authenticated content.
-
-Manual override example with Brave:
-
-```bash
-/Applications/Brave\ Browser.app/Contents/MacOS/Brave\ Browser --remote-debugging-port=9222
-export VOZ_BROWSER_CDP_URL=http://127.0.0.1:9222
-python -m voz_knowledge_mcp.cli read-thread "https://voz.vn/t/example.123/" --mode browser
-```
-
-Multiple logged-in browsers can be tried in order:
-
-```bash
-/Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome --remote-debugging-port=9223
-/Applications/Brave\ Browser.app/Contents/MacOS/Brave\ Browser --remote-debugging-port=9222
-export VOZ_BROWSER_CDP_URLS=http://127.0.0.1:9223,http://127.0.0.1:9222
-python -m voz_knowledge_mcp.cli read-thread "https://voz.vn/t/example.123/" --mode browser
-```
-
-`VOZ_BROWSER_CDP_URLS` wins first. After that, the finite fallback order is:
-
-```text
-VOZ_CHROME_CDP_URL
-VOZ_BRAVE_CDP_URL
-VOZ_EDGE_CDP_URL
-VOZ_CHROMIUM_CDP_URL
-VOZ_ARC_CDP_URL
-VOZ_VIVALDI_CDP_URL
-VOZ_OPERA_CDP_URL
-VOZ_COCCOC_CDP_URL
-VOZ_BROWSER_CDP_URL
-```
-
-Set `VOZ_AUTO_LAUNCH_BROWSERS=0` to disable automatic browser launch and use only configured CDP endpoints.
+The server controls the browser through CDP (Chrome DevTools Protocol) on a random port of `127.0.0.1`. Never expose that port to a network, because anything that reaches it controls the browser session.
 
 ## Local Data
 
@@ -223,7 +204,7 @@ Machine-readable crawl data is written under `archive/`:
 - `archive/raw/`: raw HTML snapshots for debugging.
 - `archive/exports/`: JSON exports.
 - `archive/packets/`: full-thread knowledge packets.
-- `archive/browser-profiles/`: dedicated browser profiles for auto-launched browser fallback.
+- `archive/browser-profiles/`: the dedicated browser profile, including your VOZ login.
 
 Both `reports/` and `archive/` are ignored by git because they may contain crawled forum content, private session data, or user-specific notes.
 
@@ -243,7 +224,7 @@ VOZ_ARCHIVE_DB=my-archive/voz_archive.sqlite
 
 ## Limitations
 
-- This project does not bypass VOZ permissions or login requirements. The opt-in `VOZ_CAPTCHA_SOLVER=click` path only clicks a Cloudflare challenge checkbox in the dedicated browser profile; it does not log in or grant access to restricted content.
+- This project does not bypass VOZ permissions or login requirements. It only clicks the checkbox of a Cloudflare check in its own browser window; it does not log in or grant access to restricted content.
 - It does not store VOZ passwords.
 - It does not use cookies by default.
 - It does not OCR or interpret screenshots in v1.

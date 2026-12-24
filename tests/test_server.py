@@ -32,7 +32,7 @@ class ToolSchemaTest(unittest.TestCase):
     def test_every_tool_is_registered(self):
         expected = {
             "ask_voz", "search_voz", "hot_threads", "read_voz_pages", "save_voz_report", "read_thread", "summarize_thread", "search_archive",
-            "search_archive_grouped", "extract_links", "crawl_threads", "build_thread_packet", "topic_digest", "setup_browser_cdp",
+            "search_archive_grouped", "extract_links", "crawl_threads", "build_thread_packet", "topic_digest", "login_voz",
         }  # fmt: skip
         self.assertEqual(set(self.tools), expected)
 

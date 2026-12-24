@@ -1,8 +1,7 @@
 import json
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING
 from urllib.parse import urljoin
 
 import requests
@@ -13,9 +12,6 @@ from .knowledge import topic_digest as build_topic_digest
 from .models import AssetRow, CrawlFailure, CrawlMode, CrawlResult, JsonDict, PostRow, SourceMode, ThreadPage
 from .parser import VozParser
 from .storage import ArchiveStore
-
-if TYPE_CHECKING:
-    from playwright.sync_api import Playwright
 
 
 class VozCrawlerError(RuntimeError):
@@ -128,13 +124,16 @@ class VozCrawler:
 
     def _crawl_with_mode(self, url: str, mode: SourceMode, max_pages: int | None) -> list[ThreadPage]:
         if mode == "public":
-            return self._crawl_public(url, max_pages=max_pages, session=requests.Session())
+            session = requests.Session()
+            return self._crawl_pages(url, max_pages, lambda page_url: self._fetch(session, page_url))
         if mode == "browser":
-            return self._crawl_browser(url, max_pages=max_pages)
+            from .live import BrowserSession  # live imports this module.
+
+            return self._crawl_pages(url, max_pages, BrowserSession(self).fetch)
         raise ValueError(f"Unknown crawl mode: {mode}")
 
-    def _crawl_public(self, url: str, max_pages: int | None, session: requests.Session) -> list[ThreadPage]:
-        first_html = self._fetch(session, url)
+    def _crawl_pages(self, url: str, max_pages: int | None, fetch: Callable[[str], str]) -> list[ThreadPage]:
+        first_html = fetch(url)
         first_page = self.parser.parse_thread_page(first_html, url)
         page_total = min(first_page.page_count, max_pages or first_page.page_count)
         pages = [first_page]
@@ -142,65 +141,10 @@ class VozCrawler:
         for page_number in range(2, page_total + 1):
             time.sleep(self.delay_seconds)
             page_url = self._page_url(url, page_number)
-            html = self._fetch(session, page_url)
+            html = fetch(page_url)
             self._write_raw(url, page_number, html)
             pages.append(self.parser.parse_thread_page(html, page_url))
         return pages
-
-    def _crawl_browser(self, url: str, max_pages: int | None) -> list[ThreadPage]:
-        cdp_urls = self._browser_cdp_urls()
-        if not cdp_urls:
-            raise VozCrawlerError("Set VOZ_BROWSER_CDP_URLS or a browser-specific CDP URL")
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError as exc:
-            raise VozCrawlerError("Install playwright and browser support for browser fallback") from exc
-
-        last_error: Exception | None = None
-        with sync_playwright() as p:
-            for cdp_url in cdp_urls:
-                try:
-                    pages = self._crawl_browser_url(p, cdp_url, url, max_pages)
-                    if self._looks_complete(pages):
-                        return pages
-                    last_error = VozCrawlerError(f"{cdp_url} returned no posts")
-                except Exception as exc:  # noqa: BLE001 - try the next browser.
-                    last_error = exc
-        raise VozCrawlerError(str(last_error) if last_error else "No browser CDP endpoint worked")
-
-    def _crawl_browser_url(self, playwright: "Playwright", cdp_url: str, url: str, max_pages: int | None) -> list[ThreadPage]:
-        pages: list[ThreadPage] = []
-        browser = playwright.chromium.connect_over_cdp(cdp_url)
-        try:
-            context = browser.contexts[0] if browser.contexts else browser.new_context()
-            page = context.new_page()
-            try:
-                page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_seconds * 1000)
-                first_html = page.content()
-                first_page = self.parser.parse_thread_page(first_html, url)
-                page_total = min(first_page.page_count, max_pages or first_page.page_count)
-                pages.append(first_page)
-                self._write_raw(url, 1, first_html)
-                for page_number in range(2, page_total + 1):
-                    self.cdp_manager.touch(cdp_url)  # A long thread can take longer than the idle limit.
-                    time.sleep(self.delay_seconds)
-                    page_url = self._page_url(url, page_number)
-                    page.goto(page_url, wait_until="domcontentloaded", timeout=self.timeout_seconds * 1000)
-                    html = page.content()
-                    self._write_raw(url, page_number, html)
-                    pages.append(self.parser.parse_thread_page(html, page_url))
-            finally:
-                page.close()
-        finally:
-            browser.close()
-        return pages
-
-    def _browser_cdp_urls(self) -> list[str]:
-        configured = self.cdp_manager.cdp_urls(auto_launch=False)
-        if configured:
-            return configured
-        primary = self.cdp_manager.primary_url()  # Launch one browser, not every installed one.
-        return [primary] if primary else []
 
     def _fetch(self, session: requests.Session, url: str) -> str:
         headers = {

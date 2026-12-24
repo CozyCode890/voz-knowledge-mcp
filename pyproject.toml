@@ -38,7 +38,7 @@ warn_unreachable = true
 enable_error_code = ["exhaustive-match", "possibly-undefined", "redundant-expr", "truthy-bool"]
 
 [[tool.mypy.overrides]]
-module = "playwright_captcha.*" # Ships no type information.
+module = "cloakbrowser.*" # Ships no type information.
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

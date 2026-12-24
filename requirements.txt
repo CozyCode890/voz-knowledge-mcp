@@ -2,5 +2,7 @@ beautifulsoup4>=4.12.0
 mcp>=2.0.0,<3
 pydantic>=2.0.0
 requests>=2.31.0
-playwright>=1.40.0
-playwright-captcha>=0.1.6,<0.2
+# CloakBrowser 0.7 and later need a license key on every launch.
+cloakbrowser==0.6.5
+# CloakBrowser 0.6.5 imports Playwright internals that 1.65 renamed.
+playwright>=1.53,<1.65
