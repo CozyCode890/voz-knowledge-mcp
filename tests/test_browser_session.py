@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 from playwright.sync_api import Error as PlaywrightError
 
 from tests.support import CrawlerTestCase, search_page
+from voz_knowledge_mcp import live as live_module
 from voz_knowledge_mcp.browser_cdp import BrowserUnavailable
 from voz_knowledge_mcp.live import BrowserSession, UserAway, VerificationNeeded, VozError, click_check, page_state
 
@@ -77,6 +78,39 @@ class SharedWindowTest(CrawlerTestCase):
                     with self.assertRaises(VerificationNeeded):
                         session.fetch("https://voz.vn/search/")
             self.assertEqual(opened.call_count, 3)
+
+    def test_a_waiting_call_is_not_refused_for_another_pages_error(self):
+        session, opened, results = BrowserSession(self.crawler), [], []
+        first_is_open = threading.Event()
+
+        def open_page(_context, url, _error_type):
+            opened.append(url)
+            if url == "vip":
+                first_is_open.set()
+                time.sleep(0.2)
+                raise VozError("không có quyền")
+            return "ok"
+
+        def search():
+            first_is_open.wait(5)
+            results.append(session.fetch("tim"))
+
+        with patch.object(session, "_open", side_effect=open_page):
+            waiting = threading.Thread(target=search)
+            waiting.start()
+            with self.assertRaises(VozError):
+                session.fetch("vip")
+            waiting.join(5)
+        self.assertEqual((opened, results), (["vip", "tim"], ["ok"]))
+
+    def test_calls_give_up_on_a_browser_that_stays_busy(self):
+        session = BrowserSession(self.crawler)
+        with patch("voz_knowledge_mcp.live.BUSY_SECONDS", 0.05), patch.object(session, "_in_browser", return_value="ok"):
+            with live_module._browser_lock:
+                for use in (lambda: session.fetch("https://voz.vn/"), session.login):
+                    with self.assertRaisesRegex(VerificationNeeded, "đang bận"):
+                        use()
+            self.assertEqual(session.fetch("https://voz.vn/"), "ok")
 
     def test_other_failures_do_not_pause_later_calls(self):
         session = BrowserSession(self.crawler)

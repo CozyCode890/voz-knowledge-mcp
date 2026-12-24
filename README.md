@@ -98,7 +98,28 @@ Some clients, such as Claude Code, have no `cwd` setting. Pass absolute paths in
 }
 ```
 
-Companion Codex skill for agents: `skills/voz-knowledge/SKILL.md`.
+## Skills
+
+The server delivers four skills over MCP, through the [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview). They are written in Vietnamese.
+
+| Skill | Use when |
+| --- | --- |
+| `tu-van-mua` | Deciding whether to buy something: praise, complaints, common faults, asking prices on VOZ, and a verdict. |
+| `nghien-cuu-sau` | Researching a topic across many threads, read to the end. Saves a report. |
+| `diem-tin` | Catching up on active threads about AI, programming, technology and education, or a topic you name. |
+| `rut-kinh-nghiem` | Turning one long thread into a practical guide. Saves a report. |
+
+- **Claude Code**, in a terminal or the desktop app's Code tab: type `/voz_knowledge:tu-van-mua`, or just ask. It needs version 2.1.331 or later, and the server must be added to Claude Code itself, because Claude Code does not load skills from servers in `claude_desktop_config.json`:
+
+  ```bash
+  claude mcp add voz_knowledge --scope user -e PYTHONPATH=/path/to/voz-knowledge-mcp -e VOZ_ARCHIVE_DIR=/path/to/voz-knowledge-mcp/archive -e VOZ_REPORTS_DIR=/path/to/voz-knowledge-mcp/reports/voz -- /path/to/voz-knowledge-mcp/.venv/bin/python -m voz_knowledge_mcp.server
+  ```
+
+- **Claude chat**, in the desktop app, on the web and on phones: skills appear only when the server is a claude.ai connector. See [Remote connector](#remote-connector).
+- **Clients without skill support**: the AI client reads the same instructions with the `read_skill` tool.
+- **Agents that load skills from folders**, such as Codex: copy the folders in `skills/`.
+
+Each skill is one `skills/<name>/SKILL.md`. Restart the server after editing one.
 
 ## Tools
 
@@ -109,7 +130,7 @@ Companion Codex skill for agents: `skills/voz-knowledge/SKILL.md`.
 | `hot_threads(box=None, topic=None, limit=10)` | List the threads being discussed most right now. |
 | `read_voz_pages(url, start_page=1)` | Read a whole thread in chunks for in-depth research. |
 | `save_voz_report(title, markdown)` | Save a finished report under `reports/voz/`. |
-| `read_thread(url, mode="auto", max_pages=None)` | Archive a VOZ thread and return structured posts/assets. |
+| `read_thread(url, mode="auto", max_pages=None)` | Archive a VOZ thread and return where it was saved. |
 | `summarize_thread(url, mode="auto")` | Create a readable Markdown summary under `reports/voz/summaries/`. |
 | `search_archive(query, limit=50)` | Do a quick keyword lookup in archived posts. |
 | `search_archive_grouped(query, limit_per_group=5, max_matches=500)` | Search and group matching posts by topic. |
@@ -117,6 +138,7 @@ Companion Codex skill for agents: `skills/voz-knowledge/SKILL.md`.
 | `crawl_threads(urls, mode="auto", max_pages=None)` | Archive several threads. |
 | `build_thread_packet(url, mode="auto", max_posts=None)` | Build a clean full-thread packet for insight synthesis. |
 | `topic_digest(url, topic, mode="auto", max_posts=200)` | Digest one topic from the full thread. |
+| `read_skill(name)` | Get a skill's instructions in a client that cannot load skills over MCP. |
 | `login_voz()` | Log in to VOZ in the server's browser window, or retry at once after a check nobody passed. |
 
 ## CLI Examples
@@ -168,11 +190,38 @@ For knowledge synthesis:
 6. Inspect preserved content links before writing a guide.
 7. Treat screenshots as evidence tied to their source posts, not as standalone claims.
 
-The companion skill includes `references/insight-writing.md` for turning long VOZ threads into useful knowledge notes.
+The `rut-kinh-nghiem` skill walks an AI client through this for one thread, and `nghien-cuu-sau` for a whole topic.
+
+## Remote Connector
+
+This runs the server over HTTP so that claude.ai can reach it as a custom connector. It works while your computer is on.
+
+1. Choose a password of at least 12 characters. Only its scrypt hash is stored, in `~/.voz-mcp` (change with `VOZ_DATA_DIR`).
+
+   ```powershell
+   .venv\Scripts\python -m voz_knowledge_mcp.remote --set-password
+   ```
+
+2. Give the server an HTTPS address with a tunnel, for example a Cloudflare Tunnel public hostname that points to `http://127.0.0.1:8788`. Never open the port itself to the Internet.
+3. Start it in the background, now and at every sign-in to Windows:
+
+   ```powershell
+   scripts\install-connector.ps1 -PublicUrl https://voz.example.com
+   ```
+
+   The archive and reports are kept in this project's folder. To move the connector to another copy of the project, copy `archive/` and `reports/` there first.
+
+   On other systems, run `python -m voz_knowledge_mcp.remote --public-url https://voz.example.com` with your service manager.
+
+4. In Claude, open Settings, Connectors, Add custom connector, enter `https://voz.example.com/mcp`, and sign in with the password.
+
+Anyone with the password can use every tool, including reading your archive and saving reports on this computer. Sign-ins are delivered only to Claude's own address, five wrong passwords lock the sender out for 15 minutes, and tokens are stored as hashes. Setting a new password, or deleting `oauth-state.json`, signs every client out. Errors are in `server.log`.
+
+Cloudflare checks and `login_voz` open their window on the computer that runs the server. From a phone, pass them there or let the search fall back to web search.
 
 ## Read Modes
 
-`mode="auto"` reads public content first, then tries browser mode. If the browser returns readable posts, the MCP uses the browser result and stops. If browser fallback fails, it keeps the public baseline when public worked.
+`mode="auto"` reads public content, and opens the browser only when VOZ refuses it or shows no posts.
 
 `mode="public"` reads only content visible without login.
 
@@ -233,7 +282,7 @@ VOZ_ARCHIVE_DB=my-archive/voz_archive.sqlite
 
 ## Privacy and Safety
 
-Keep this server local. Do not expose browser CDP ports publicly. Do not commit `archive/`, `reports/`, browser profiles, cookies, exported private content, or other session data.
+Keep this server local, or behind the sign-in of the [remote connector](#remote-connector). Do not expose browser CDP ports publicly. Do not commit `archive/`, `reports/`, browser profiles, cookies, exported private content, or other session data.
 
 When summarizing forum content, preserve useful source links and avoid presenting unverified claims as facts.
 

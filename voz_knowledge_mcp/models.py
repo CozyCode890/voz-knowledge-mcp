@@ -29,6 +29,8 @@ class ThreadPage:
     title: str
     page_count: int
     posts: list[ParsedPost] = field(default_factory=list)
+    number: int = 1
+    canonical_url: str = ""  # The thread that VOZ says the page belongs to.
 
 
 # -- archive rows -----------------------------------------------------------------------------------
@@ -117,7 +119,6 @@ class CompactPost(TypedDict):
 class CrawlNotes(TypedDict, total=False):
     json_path: str
     public_fallback_error: str
-    browser_fallback_error: str
 
 
 class CrawlResult(CrawlNotes):
@@ -171,18 +172,25 @@ class SearchThread(SearchCounters):
     matches: list[SearchMatch]
 
 
-class ReplyContext(TypedDict, total=False):
+class PostExtras(TypedDict, total=False):
     replying_to: str
+    links: list[str]
+    links_omitted: int
 
 
-class PostView(ReplyContext):
+class PostView(PostExtras):
     author: str
     posted_at: str
     link: str
     text: str
 
 
-class SampledThread(TypedDict):
+class UnreadParts(TypedDict, total=False):
+    links_not_read: list[str]
+    pages_not_read: list[int]
+
+
+class SampledThread(UnreadParts):
     title: str
     url: str
     pages_total: int

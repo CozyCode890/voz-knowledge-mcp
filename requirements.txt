@@ -1,5 +1,5 @@
 beautifulsoup4>=4.12.0
-mcp>=2.0.0,<3
+mcp[skills]>=2.4.1,<3
 pydantic>=2.0.0
 requests>=2.31.0
 # CloakBrowser 0.7 and later need a license key on every launch.

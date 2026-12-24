@@ -10,7 +10,7 @@ from .browser_cdp import BrowserCdpManager
 from .knowledge import build_packet
 from .knowledge import topic_digest as build_topic_digest
 from .models import AssetRow, CrawlFailure, CrawlMode, CrawlResult, JsonDict, PostRow, SourceMode, ThreadPage
-from .parser import VozParser
+from .parser import BASE_URL, SHORT_POST_RE, VozParser, thread_url
 from .storage import ArchiveStore
 
 
@@ -42,6 +42,10 @@ class VozCrawler:
             directory.mkdir(parents=True, exist_ok=True)
 
     def read_thread(self, url: str, mode: CrawlMode = "auto", max_pages: int | None = None) -> CrawlResult:
+        try:
+            url = thread_url(self.full_link(url, lambda link: self._look_up(link, mode)))
+        except requests.RequestException as exc:
+            raise VozCrawlerError(str(exc)) from exc
         if mode == "auto":
             return self._read_thread_auto(url, max_pages=max_pages)
 
@@ -53,34 +57,52 @@ class VozCrawler:
             raise VozCrawlerError(str(exc)) from exc
         raise VozCrawlerError(f"{mode} mode returned no posts")
 
+    def full_link(self, url: str, fetch: Callable[[str], str]) -> str:
+        """Turn a link that names only a post into one that names its thread too; other links only have to be VOZ thread links."""
+        url = (url or "").strip()
+        short = SHORT_POST_RE.match(url)
+        if not short:
+            thread_url(url)
+            return url
+        page = self.parser.parse_thread_page(fetch(f"{BASE_URL}/p/{short.group(1)}/"), url)
+        if not page.canonical_url:
+            raise VozCrawlerError(f"Could not find the thread {url} belongs to.")
+        return f"{page.canonical_url}post-{short.group(1)}"
+
+    def _look_up(self, url: str, mode: CrawlMode) -> str:
+        from .live import BrowserSession, VerificationNeeded  # live imports this module.
+
+        if mode != "browser":
+            try:
+                html = self._fetch(requests.Session(), url)
+                time.sleep(self.delay_seconds)  # The thread itself is read next.
+                return html
+            except VozCrawlerError:
+                if mode == "public":
+                    raise
+        try:
+            return BrowserSession(self).fetch(url)
+        except VerificationNeeded as exc:
+            raise VozCrawlerError(str(exc)) from exc
+
     def _read_thread_auto(self, url: str, max_pages: int | None) -> CrawlResult:
-        public_result: CrawlResult | None = None
-        public_error: Exception | None = None
-        browser_error: Exception
+        """Open the browser only for what VOZ refuses to plain requests: its checks can keep the user, and searches, waiting."""
         try:
-            public_pages = self._crawl_with_mode(url, "public", max_pages)
-            if self._looks_complete(public_pages):
-                public_result = self._persist(url, public_pages, "public")
-            else:
-                public_error = VozCrawlerError("public mode returned no posts")
+            pages = self._crawl_with_mode(url, "public", max_pages)
+            if self._looks_complete(pages):
+                return self._persist(url, pages, "public")
+            public_error = "public mode returned no posts"
         except Exception as exc:  # noqa: BLE001 - the browser may still work.
-            public_error = exc
-
+            public_error = str(exc)
         try:
-            browser_pages = self._crawl_with_mode(url, "browser", max_pages)
-            if self._looks_complete(browser_pages):
-                result = self._persist(url, browser_pages, "browser")
-                if public_error:
-                    result["public_fallback_error"] = str(public_error)
-                return result
-            browser_error = VozCrawlerError("browser mode returned no posts")
-        except Exception as exc:  # noqa: BLE001 - reported below.
-            browser_error = exc
-
-        if public_result:
-            public_result["browser_fallback_error"] = str(browser_error)
-            return public_result
-        raise VozCrawlerError(str(browser_error))
+            pages = self._crawl_with_mode(url, "browser", max_pages)
+        except Exception as exc:
+            raise VozCrawlerError(str(exc)) from exc
+        if not self._looks_complete(pages):
+            raise VozCrawlerError("browser mode returned no posts")
+        result = self._persist(url, pages, "browser")
+        result["public_fallback_error"] = public_error
+        return result
 
     def crawl_threads(self, urls: Iterable[str], mode: CrawlMode = "auto", max_pages: int | None = None) -> list[CrawlResult | CrawlFailure]:
         results: list[CrawlResult | CrawlFailure] = []
@@ -157,18 +179,17 @@ class VozCrawler:
         response.raise_for_status()
         return response.text
 
-    def _persist(self, original_url: str, pages: list[ThreadPage], mode: SourceMode) -> CrawlResult:
-        thread_url = original_url
+    def _persist(self, url: str, pages: list[ThreadPage], mode: SourceMode) -> CrawlResult:
         title = pages[0].title
         total_posts = 0
         for page in pages:
-            canonical_page = ThreadPage(url=thread_url, title=title, page_count=pages[0].page_count, posts=page.posts)
+            canonical_page = ThreadPage(url=url, title=title, page_count=pages[0].page_count, posts=page.posts)
             total_posts += self.store.save_thread_page(canonical_page, mode)["posts_saved"]
-        archived_posts = self.store.get_thread_posts(thread_url)
-        archived_assets = self.store.list_assets(thread_url)
+        archived_posts = self.store.get_thread_posts(url)
+        archived_assets = self.store.list_assets(url)
         payload: CrawlResult = {
             "ok": True,
-            "thread_url": thread_url,
+            "thread_url": url,
             "title": title,
             "source_mode": mode,
             "pages_read": len(pages),
@@ -176,7 +197,7 @@ class VozCrawler:
             "posts": archived_posts,
             "assets": archived_assets,
         }
-        json_path = self.exports_dir / f"{self._slug(thread_url)}.json"
+        json_path = self.exports_dir / f"{self._slug(url)}.json"
         json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         payload["json_path"] = str(json_path)
         return payload

@@ -1,13 +1,27 @@
 import json
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast
 
 from .knowledge import classify_topics, compact_post
-from .models import ArchiveSource, AssetRow, FoundPost, JsonDict, ParsedPost, PostRow, ThreadPage, ThreadRow
+from .models import ArchiveSource, AssetRow, FoundPost, JsonDict, ParsedPost, PostRow, SearchSort, ThreadPage, ThreadRow
+from .parser import parse_time, query_words, split_words
+
+
+@contextmanager
+def connect(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """Open an SQLite file for one transaction, then close it."""
+    # sqlite3's own context manager commits but never closes, which locks the file on Windows.
+    conn = sqlite3.connect(db_path, timeout=30)  # noqa: TID251 - closed below.
+    conn.row_factory = sqlite3.Row
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 class ArchiveStore:
@@ -56,20 +70,40 @@ class ArchiveStore:
         return cast(ThreadRow, dict(row)) if row else None
 
     def search_archive(self, query: str, limit: int = 50) -> list[FoundPost]:
-        pattern = f"%{query}%"
+        # A renamed thread is archived once under each address. Post ids are unique across VOZ.
+        found = {post["post_id"] or f"{post['thread_url']} {place}": post for place, post in reversed(list(enumerate(self.find_posts([query]))))}
+        return list(reversed(found.values()))[:limit]
+
+    def find_posts(self, queries: list[str], sort: SearchSort = "relevance", newer_than: int = 0, in_text: bool = False) -> list[FoundPost]:
+        """Find the posts that hold every word of at least one query, counting the title of their thread and their author.
+
+        Posts with more of the words in their own text come first, then newer ones.
+        newer_than: in seconds since 1970. It leaves out posts whose time is unknown.
+        in_text: leave out posts that hold none of the words in their own text.
+        """
+        groups = [set(words) for words in query_words(queries)]
+        around: dict[tuple[str, str], set[str]] = {}  # A thread has far more posts than titles and authors.
+        found: list[tuple[float, int, FoundPost]] = []
         with self._connect() as conn:
-            rows = conn.execute(
+            # Every post is read: about 3 seconds for 100,000 of them, and there is no second copy of the text to keep in step.
+            for row in conn.execute(
                 """
                 SELECT p.thread_url, t.title, p.post_id, p.username, p.timestamp, p.body_text
                 FROM posts p
                 JOIN threads t ON t.url = p.thread_url
-                WHERE p.body_text LIKE ? OR p.username LIKE ? OR t.title LIKE ?
-                ORDER BY p.timestamp DESC, p.post_id DESC
-                LIMIT ?
-                """,
-                (pattern, pattern, pattern, limit),
-            ).fetchall()
-        return [cast(FoundPost, dict(row)) for row in rows]
+                """
+            ):
+                place = (row["title"], row["username"])
+                if place not in around:
+                    around[place] = set(split_words(" ".join(place)))
+                text = set(split_words(row["body_text"]))
+                share = max((len(words & text) / len(words) for words in groups if words <= text | around[place]), default=None)
+                if share or (share is not None and not in_text):
+                    written = parse_time(row["timestamp"]) or 0  # The times are text in the archive, and as text they do not always sort right.
+                    if written >= newer_than:
+                        found.append((share, written, cast(FoundPost, dict(row))))
+        found.sort(key=lambda hit: (hit[0] if sort == "relevance" else 0, hit[1], int(hit[2]["post_id"] or 0)), reverse=True)
+        return [post for _share, _written, post in found]
 
     def search_archive_grouped(self, query: str, limit_per_group: int = 5, max_matches: int = 500) -> JsonDict:
         matches = self.search_archive(query, limit=max_matches)
@@ -167,16 +201,8 @@ class ArchiveStore:
                 (thread_url, post.post_id, "image", url, "found", crawled_at),
             )
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        # sqlite3's own context manager commits but never closes, which locks the file on Windows.
-        conn = sqlite3.connect(self.db_path)  # noqa: TID251 - closed below.
-        conn.row_factory = sqlite3.Row
-        try:
-            with conn:
-                yield conn
-        finally:
-            conn.close()
+    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        return connect(self.db_path)
 
     def _init_schema(self) -> None:
         with self._connect() as conn:

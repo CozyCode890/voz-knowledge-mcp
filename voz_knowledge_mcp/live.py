@@ -8,24 +8,34 @@ import os
 import re
 import threading
 import time
-import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, ClassVar, Protocol, TypedDict, TypeVar
 from urllib.parse import urlencode, urljoin, urlsplit
 
 import requests
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup
 
 from .browser_cdp import BrowserUnavailable
 from .crawler import VozCrawler, VozCrawlerError
+from .knowledge import is_noise_url
 from .models import JsonDict, ListingRow, ParsedPost, PostView, SampledThread, SearchSort, SearchThread, ThreadPage
-from .parser import attribute
+from .parser import (
+    BASE_URL,
+    attribute,
+    linked_place,
+    node_text,
+    parse_count,
+    parse_listing,
+    parse_time,
+    plain,
+    thread_id,
+    thread_url,
+)
 
 if TYPE_CHECKING:
     from playwright.sync_api import Browser, BrowserContext, Page, Playwright
 
-BASE_URL = "https://voz.vn"
 VIETNAM_TIME = timezone(timedelta(hours=7))
 POSTS_PER_PAGE = 20
 # MCP clients cap tool results (Claude Code: 25k tokens), and Vietnamese runs at about 2 characters per token.
@@ -33,6 +43,8 @@ RESULT_CHARS = 36_000
 # Buy/sell boxes hold listings rather than opinions, so questions read them last.
 TRADE_BOX_IDS = {"68", "72", "76", "77", "78", "79", "80", "81", "82"}
 CHUNK_SECONDS = 40
+MAX_POST_LINKS = 10
+MAX_POST_LINKS_FULL = 60  # Reading a whole thread: guides list many links in one post.
 AUTO_PASS_SECONDS = 10  # Cloudflare usually lets CloakBrowser through by itself within 4 to 7 seconds.
 CLICK_SECONDS = 20  # How long to look for a checkbox and click it before asking the user.
 MAX_CLICKS = 2  # A click made before the checkbox is ready does nothing.
@@ -41,7 +53,7 @@ CHECKBOX_OFFSET = 28  # From the left edge of Cloudflare's box to the middle of 
 MAX_RELOADS = 3  # Passing a check should let the next load through; this stops an endless loop when it does not.
 LOGIN_SECONDS = 150
 COOLDOWN_SECONDS = 180
-THREAD_RE = re.compile(r"^(?:https?://(?:www\.)?voz\.vn)?/t/((?:[^/?#]+\.)?\d+)(?=[/?#]|$)")
+BUSY_SECONDS = 30  # A few queued searches fit in this; a login or a check that waits for the user does not.
 POST_RE = re.compile(r"/post-(\d+)")
 # Posts made only of these words are bumps or thanks. Short opinions such as "đừng mua" must survive.
 FILLER_RE = re.compile(
@@ -51,7 +63,8 @@ FILLER_RE = re.compile(
 _browser_lock = threading.Lock()
 T = TypeVar("T")
 ANSWER_FORMAT = (
-    "Answer in the user's language: a short conclusion first, then opinions for and opinions against, each with the "
+    "Unless a skill you are following sets its own format, answer in the user's language: a short conclusion first, "
+    "then opinions for and opinions against, each with the "
     "post date and its link. End with how many threads and posts were read and the source. Only state what the posts "
     "support; if they do not answer the question, say so."
 )
@@ -85,66 +98,6 @@ class ChosenBox(Box, total=False):
     other_matching_boxes: list[Box]
 
 
-def thread_url(url: str) -> str:
-    """Normalise any VOZ thread or post link to the thread's own URL, rejecting everything else."""
-    match = THREAD_RE.match((url or "").strip())
-    if not match:
-        raise ValueError(f"Not a VOZ thread URL: {url}")
-    return f"{BASE_URL}/t/{match.group(1)}/"
-
-
-def plain(value: str) -> str:
-    """Lowercase and strip Vietnamese accents, so 'dien thoai' matches 'Điện thoại'."""
-    decomposed = unicodedata.normalize("NFD", (value or "").lower().replace("đ", "d"))
-    return re.sub(r"\s+", " ", "".join(c for c in decomposed if not unicodedata.combining(c))).strip()
-
-
-def parse_count(value: str) -> int:
-    """Read VOZ counters: '31', '1.709' (thousands), '2K', '1,2M'."""
-    match = re.match(r"([\d.,]+)\s*([KMB]?)", (value or "").strip().upper())
-    if not match:
-        return 0
-    number, suffix = match.groups()
-    if suffix:
-        return int(float(number.replace(",", ".")) * {"K": 1_000, "M": 1_000_000, "B": 1_000_000_000}[suffix])
-    return int(re.sub(r"\D", "", number) or 0)
-
-
-def _text(node: Tag | None) -> str:
-    return re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip() if node else ""
-
-
-def _time(node: Tag | None) -> str:
-    return attribute(node, "datetime")
-
-
-def parse_listing(html: str) -> list[ListingRow]:
-    """Parse the thread rows of a box or of the 'new posts' page."""
-    rows: list[ListingRow] = []
-    for item in BeautifulSoup(html, "html.parser").select(".structItem--thread"):
-        link = item.select_one(".structItem-title a[data-tp-primary]") or item.select_one(".structItem-title a[href*='/t/']")
-        if not link:
-            continue
-        try:
-            url = thread_url(attribute(link, "href"))
-        except ValueError:
-            continue
-        box = item.select_one(".structItem-parts a[href^='/f/'], .structItem-parts a[href^='/s/']")
-        counts = [parse_count(_text(node)) for node in item.select(".structItem-cell--meta dd")]
-        rows.append(
-            {
-                "title": _text(link),
-                "url": url,
-                "box": _text(box),
-                "replies": counts[0] if counts else 0,
-                "views": counts[1] if len(counts) > 1 else 0,
-                "started_at": _time(item.select_one(".structItem-startDate time")),
-                "last_post_at": _time(item.select_one("time.structItem-latestDate")),
-            }
-        )
-    return rows
-
-
 def parse_search_results(html: str) -> list[SearchThread]:
     """Parse search hits and group them by thread, keeping the order VOZ ranked them in."""
     threads: dict[str, SearchThread] = {}
@@ -159,7 +112,7 @@ def parse_search_results(html: str) -> list[SearchThread]:
             continue
         for label in link.select(".label, .label-append"):
             label.decompose()
-        minor = _text(row.select_one(".contentRow-minor"))
+        minor = node_text(row.select_one(".contentRow-minor"))
         box = row.select_one(".contentRow-minor a[href^='/f/'], .contentRow-minor a[href^='/s/']")
         box_id = re.search(r"(\d+)/?$", attribute(box, "href"))
         number = re.search(r"Bài viết\s*#([\d.,]+)", minor)
@@ -167,7 +120,7 @@ def parse_search_results(html: str) -> list[SearchThread]:
         post_id = POST_RE.search(href)
         thread = threads.setdefault(
             url,
-            {"title": _text(link), "url": url, "box": _text(box), "box_id": box_id.group(1) if box_id else "", "matches": []},
+            {"title": node_text(link), "url": url, "box": node_text(box), "box_id": box_id.group(1) if box_id else "", "matches": []},
         )
         if replies:
             thread["replies"] = parse_count(replies.group(1))
@@ -176,9 +129,9 @@ def parse_search_results(html: str) -> list[SearchThread]:
                 "link": urljoin(BASE_URL, href),
                 "post_id": post_id.group(1) if post_id else "",
                 "post_number": parse_count(number.group(1)) if number else 1,
-                "author": _text(row.select_one(".contentRow-minor .username")),
-                "posted_at": _time(row.select_one("time")),
-                "excerpt": _text(row.select_one(".contentRow-snippet")),
+                "author": node_text(row.select_one(".contentRow-minor .username")),
+                "posted_at": attribute(row.select_one("time"), "datetime"),
+                "excerpt": node_text(row.select_one(".contentRow-snippet")),
             }
         )
     return list(threads.values())
@@ -214,14 +167,27 @@ def click_check(page: "Page") -> bool:
     return False
 
 
+def _post_text(post: ParsedPost) -> str:
+    return " ".join([post.body_text, *post.embeds]).strip()
+
+
+def shared_limit(lengths: list[int], room: int) -> int:
+    """The longest text that lets all of them fit: what short texts leave unused goes to the long ones."""
+    left = len(lengths)
+    for length in sorted(lengths):
+        if length * left > room:
+            return room // left
+        room -= length
+        left -= 1
+    return max(lengths, default=0)
+
+
 def heat(row: ListingRow, now: datetime) -> float:
     """Rank by replies and views per hour of age, fading out threads that have gone quiet."""
 
     def hours_since(value: str) -> float:
-        try:
-            return max((now - datetime.strptime(value, "%Y-%m-%dT%H:%M:%S%z")).total_seconds() / 3600, 0)
-        except (ValueError, TypeError):
-            return 24 * 365
+        seconds = parse_time(value)
+        return 24 * 365 if seconds is None else max((now.timestamp() - seconds) / 3600, 0)
 
     activity = row["replies"] + row["views"] / 100
     age, quiet = hours_since(row["started_at"]), hours_since(row["last_post_at"])
@@ -240,7 +206,7 @@ class BrowserSession:
 
     def fetch(self, url: str) -> str:
         requested = time.monotonic()
-        with _browser_lock:
+        with self._browser_turn():
             until, reason = BrowserSession._pause
             if until > requested:
                 raise VerificationNeeded(reason)
@@ -248,8 +214,17 @@ class BrowserSession:
 
     def login(self) -> JsonDict:
         """Pass VOZ's check, then let the user log in. Also ends the pause after a check nobody passed."""
-        with _browser_lock:
+        with self._browser_turn():
             return self._in_browser(self._login)
+
+    @contextlib.contextmanager
+    def _browser_turn(self) -> Iterator[None]:
+        if not _browser_lock.acquire(timeout=BUSY_SECONDS):
+            raise VerificationNeeded("Trình duyệt riêng đang bận với một lệnh khác, hoặc đang chờ bạn đăng nhập hay xác minh.")
+        try:
+            yield
+        finally:
+            _browser_lock.release()
 
     def _in_browser(self, act: "Callable[[BrowserContext, type[Exception]], T]") -> T:
         from playwright.sync_api import Error as PlaywrightError
@@ -264,6 +239,8 @@ class BrowserSession:
             # Trying again at once would make the user wait again and tends to prolong Cloudflare's block.
             seconds = float(os.environ.get("VOZ_COOLDOWN_SECONDS", COOLDOWN_SECONDS))
             BrowserSession._pause = (time.monotonic() + seconds, f"{exc} Tạm ngừng mở VOZ bằng trình duyệt {seconds:.0f} giây; gọi login_voz để thử lại ngay.")
+            raise
+        except VozError:  # Only about this page: other calls can go on.
             raise
         except VerificationNeeded as exc:
             BrowserSession._pause = (time.monotonic(), str(exc))  # Calls already waiting for the browser fail the same way.
@@ -317,7 +294,7 @@ class BrowserSession:
                         asked = False
                         continue
                     if state == "error":
-                        message = _text(BeautifulSoup(html, "html.parser").select_one(".p-body-pageContent .blockMessage"))
+                        message = node_text(BeautifulSoup(html, "html.parser").select_one(".p-body-pageContent .blockMessage"))
                         raise VozError(f"VOZ báo lỗi: {message or 'không rõ nguyên nhân'}")
                     return html
                 now = time.monotonic()
@@ -397,6 +374,8 @@ class LiveVoz:
         self.browser = browser or BrowserSession(crawler)
         self.http = requests.Session()
         self._last_request = 0.0
+        self._browser_failure = ""
+        self._used_login = False  # Whether a thread was read with the user's own login.
 
     def login(self) -> JsonDict:
         return BrowserSession(self.crawler).login()
@@ -452,9 +431,16 @@ class LiveVoz:
 
     def ask(self, query: str = "", urls: list[str] | None = None, box: str | None = None, max_threads: int = 3) -> JsonDict:
         max_threads = min(max(max_threads, 1), 6)
+        failed: list[dict[str, str]] = []
+        links: dict[str, list[str]] = {}  # The links to each thread, by thread id, in the order given.
         if urls:
-            unique = dict.fromkeys(thread_url(url) for url in urls)
-            targets: list[SearchThread] = [{"title": "", "url": url, "box": "", "box_id": "", "matches": []} for url in unique]
+            for url in urls:
+                try:
+                    link = self.crawler.full_link(url, self._get)
+                    links.setdefault(thread_id(link), []).append(link)
+                except (ValueError, VozCrawlerError, VerificationNeeded, requests.RequestException) as exc:  # One bad link must not lose the others.
+                    failed.append({"url": url, "error": str(exc)})
+            targets: list[SearchThread] = [{"title": "", "url": thread_url(group[0]), "box": "", "box_id": "", "matches": []} for group in links.values()]
             result: JsonDict = {"ok": True, "query": query, "source": "Đọc trực tiếp từ link VOZ được cung cấp"}
         else:
             result = self.search(query, box=box, limit=50)
@@ -465,20 +451,14 @@ class LiveVoz:
                 targets.sort(key=lambda thread: thread["box_id"] in TRADE_BOX_IDS)
         chosen, skipped = targets[:max_threads], targets[max_threads:]
         threads: list[SampledThread] = []
-        failed: list[dict[str, str]] = []
-        blocked = ""
         for target in chosen:
-            if blocked:  # The user is away: do not wait again for every thread.
-                failed.append({"url": target["url"], "error": blocked})
-                continue
             try:
-                threads.append(self._sample_thread(target, RESULT_CHARS // len(chosen)))
+                threads.append(self._sample_thread(target, links.get(thread_id(target["url"]), []), RESULT_CHARS // len(chosen)))
             except (VozCrawlerError, VerificationNeeded, requests.RequestException) as exc:
-                blocked = str(exc) if isinstance(exc, VerificationNeeded) else ""
                 failed.append({"url": target["url"], "error": str(exc)})
         result.update(
             {
-                "ok": bool(threads) or not chosen,
+                "ok": bool(threads) or not (chosen or failed),
                 "threads": threads,
                 "threads_read": len(threads),
                 "posts_read": sum(thread["posts_read"] for thread in threads),
@@ -487,28 +467,66 @@ class LiveVoz:
         )
         if failed:
             result["failed"] = failed
+        if self._used_login:
+            result["read_while_logged_in"] = True
         if skipped:
             result["other_threads"] = [{"title": t["title"], "url": t["url"]} for t in skipped[:10]]
         return result
 
-    def _sample_thread(self, target: SearchThread, budget: int) -> SampledThread:
-        """Read the first page, the page of the best match, and the two newest pages."""
+    def _sample_thread(self, target: SearchThread, links: list[str], budget: int) -> SampledThread:
+        """Read the first page, the page of the best match, the page each link points to, and the two newest pages."""
         url = target["url"]
         first = self._thread_page(url, 1)
-        wanted = {first.page_count - 1, first.page_count}
+        by_number = {1: first}
+        linked_posts = {match["post_id"] for match in target["matches"]}
+        linked_pages: set[int] = set()
+        links_not_read: list[str] = []
+        pages_not_read: list[int] = []
+
+        def read(number: int) -> bool:
+            """Read one more page. Losing it must not lose the pages read before."""
+            if number not in by_number and number not in pages_not_read:
+                try:
+                    by_number[number] = self._thread_page(url, number)
+                except (VozCrawlerError, VerificationNeeded, requests.RequestException):
+                    pages_not_read.append(number)
+            return number in by_number
+
+        for link in links:
+            number, post_id = linked_place(link)
+            number = min(number, first.page_count)
+            if post_id:
+                linked_posts.add(post_id)
+                if post_id in {post.post_id for page in by_number.values() for post in page.posts}:
+                    continue
+                try:
+                    page = self._post_page(first, url, post_id)
+                    by_number.setdefault(page.number, page)
+                    continue
+                except (VozCrawlerError, VerificationNeeded, requests.RequestException):  # The post is gone: its page may still be there.
+                    links_not_read.append(link)
+            if number and read(number):
+                linked_pages.add(number)
+        wanted = [first.page_count - 1, first.page_count]
         if target["matches"]:
-            wanted.add((target["matches"][0]["post_number"] - 1) // POSTS_PER_PAGE + 1)
-        numbers = sorted(n for n in wanted if 1 < n <= first.page_count)
-        pages = [first] + [self._thread_page(url, number) for number in numbers]
+            wanted.append((target["matches"][0]["post_number"] - 1) // POSTS_PER_PAGE + 1)
+        for number in wanted:
+            if 1 < number <= first.page_count:
+                read(number)
+        numbers = sorted(by_number)
+        pages = [by_number[number] for number in numbers]
         self._archive(url, first, pages)
 
         posts = self._unique_posts(pages)
-        matched = {match["post_id"] for match in target["matches"]}
-        useful = [post for post in posts if post.post_id in matched or not self._is_noise(post)]
-        # Under a size limit, keep the opening post, then the search hits, then the newest posts.
+        useful = [post for post in posts if post.post_id in linked_posts or not self._is_noise(post)]
+        # Under a size limit, keep the opening post and the linked posts, then take turns between linked pages and the newest posts.
+        on_linked_page = {post.post_id for number in linked_pages for post in by_number[number].posts}
+        from_pages = [i for i, post in enumerate(useful) if post.post_id in on_linked_page]
+        newest = [i for i, post in reversed(list(enumerate(useful))) if post.post_id not in on_linked_page]
+        turn = {index: place for group in (from_pages, newest) for place, index in enumerate(group)}
         ranked = sorted(
             range(len(useful)),
-            key=lambda i: (useful[i] is not posts[0], useful[i].post_id not in matched, -i),
+            key=lambda i: (useful[i] is not posts[0], useful[i].post_id not in linked_posts, turn[i]),
         )
         kept: dict[int, PostView] = {}
         used = 0
@@ -520,39 +538,55 @@ class LiveVoz:
                 break
             kept[index] = view
             used += size
-        return {
+        thread: SampledThread = {
             "title": first.title,
             "url": url,
             "pages_total": first.page_count,
-            "pages_read": [1, *numbers],
-            "posts_read": len(posts),
+            "pages_read": numbers,
+            "posts_read": len(kept),
             "posts_omitted": len(useful) - len(kept),
             "filler_posts_skipped": len(posts) - len(useful),
             "posts": [kept[index] for index in sorted(kept)],
         }
+        if links_not_read:
+            thread["links_not_read"] = links_not_read
+        if pages_not_read:
+            thread["pages_not_read"] = sorted(pages_not_read)
+        return thread
 
     # -- full reading for research --------------------------------------------------------------
 
     def read_pages(self, url: str, start_page: int = 1) -> JsonDict:
-        url = thread_url(url)
+        url = thread_url(self.crawler.full_link(url, self._get))
         start_page = max(start_page, 1)
         started = time.monotonic()
         pages: list[ThreadPage] = []
         views: list[PostView] = []
         used = filler = 0
         number, total = start_page, start_page
+        error = ""
         while number <= total:
             if pages and time.monotonic() - started > CHUNK_SECONDS:
                 break
-            page = self._thread_page(url, number)
+            try:
+                page = self._thread_page(url, number)
+            except (VozCrawlerError, VerificationNeeded, requests.RequestException) as exc:
+                if not pages:
+                    raise
+                error = str(exc)  # Hand over the pages read so far; next_page is the one that failed.
+                break
             total = page.page_count
             if number > total:  # VOZ serves the last page for numbers past the end.
                 break
             useful = [post for post in page.posts if not self._is_noise(post)]
-            # A single page always fits: posts are only shortened when 20 long ones would overflow the result.
-            overhead = sum(self._size(self._post_view(url, post, 0)) for post in useful)
-            limit = max((RESULT_CHARS - overhead) // max(len(useful), 1), 300)
-            page_views = [self._post_view(url, post, limit) for post in useful]
+            # A single page always fits: links, then the longest posts, are cut only when the page would overflow the result.
+            max_links = MAX_POST_LINKS_FULL
+            overhead = sum(self._size(self._post_view(url, post, 0, max_links)) for post in useful)
+            if overhead > RESULT_CHARS // 2:
+                max_links = MAX_POST_LINKS
+                overhead = sum(self._size(self._post_view(url, post, 0, max_links)) for post in useful)
+            limit = max(shared_limit([len(_post_text(post)) for post in useful], RESULT_CHARS - overhead), 300)
+            page_views = [self._post_view(url, post, limit, max_links) for post in useful]
             size = sum(self._size(view) for view in page_views)
             if pages and used + size > RESULT_CHARS:
                 break
@@ -563,7 +597,7 @@ class LiveVoz:
             number += 1
         if pages:
             self._archive(url, pages[0], pages)
-        return {
+        result: JsonDict = {
             "ok": True,
             "title": pages[0].title if pages else "",
             "url": url,
@@ -573,6 +607,11 @@ class LiveVoz:
             "filler_posts_skipped": filler,
             "posts": views,
         }
+        if error:
+            result["error"] = error
+        if self._used_login:
+            result["read_while_logged_in"] = True
+        return result
 
     def save_report(self, title: str, markdown: str) -> JsonDict:
         if not (markdown or "").strip():
@@ -636,20 +675,38 @@ class LiveVoz:
         try:
             return self.crawler._fetch(self.http, url)
         except VozCrawlerError:
-            return self.browser.fetch(url)
+            if self._browser_failure:  # Do not wait for the browser, or the user, again for every page.
+                raise VerificationNeeded(self._browser_failure) from None
+            try:
+                html = self.browser.fetch(url)
+            except VozError:  # Only about this page.
+                raise
+            except VerificationNeeded as exc:
+                self._browser_failure = str(exc)
+                raise
+            self._used_login = self._used_login or is_logged_in(html)
+            return html
         finally:
             self._last_request = time.monotonic()
 
-    def _thread_page(self, url: str, number: int) -> ThreadPage:
-        page = self.crawler.parser.parse_thread_page(self._get(url if number == 1 else f"{url}page-{number}"), url)
+    def _read_page(self, page_url: str, url: str) -> ThreadPage:
+        page = self.crawler.parser.parse_thread_page(self._get(page_url), url)
         if not page.posts:
-            raise VozCrawlerError(f"No readable posts on page {number} of {url}")
+            raise VozCrawlerError(f"No readable posts on {page_url}.")
+        return page
+
+    def _thread_page(self, url: str, number: int) -> ThreadPage:
+        return self._read_page(url if number == 1 else f"{url}page-{number}", url)
+
+    def _post_page(self, first: ThreadPage, url: str, post_id: str) -> ThreadPage:
+        """Let VOZ find the page a post is on. It follows a post id anywhere, even into another thread."""
+        page = self._read_page(f"{url}post-{post_id}", url)
+        if page.canonical_url != first.canonical_url:
+            raise VozCrawlerError(f"Post {post_id} is not in {url}")
         return page
 
     def _archive(self, url: str, first: ThreadPage, pages: list[ThreadPage]) -> None:
-        self.crawler.store.save_thread_page(
-            ThreadPage(url=url, title=first.title, page_count=first.page_count, posts=self._unique_posts(pages)), "live"
-        )
+        self.crawler.store.save_thread_page(ThreadPage(url=url, title=first.title, page_count=first.page_count, posts=self._unique_posts(pages)), "live")
 
     def _unique_posts(self, pages: list[ThreadPage]) -> list[ParsedPost]:
         return list({post.post_id: post for page in pages for post in page.posts}.values())
@@ -662,14 +719,19 @@ class LiveVoz:
     def _size(self, view: PostView) -> int:
         return len(json.dumps(view, ensure_ascii=False, indent=2))
 
-    def _post_view(self, url: str, post: ParsedPost, max_chars: int) -> PostView:
-        text = " ".join([post.body_text, *post.embeds]).strip()
+    def _post_view(self, url: str, post: ParsedPost, max_chars: int, max_links: int = MAX_POST_LINKS) -> PostView:
+        text = _post_text(post)
         view: PostView = {
             "author": post.username,
             "posted_at": post.timestamp,
             "link": f"{url}post-{post.post_id}",
             "text": text if len(text) <= max_chars else text[:max_chars] + " […]",
         }
+        links = [link for link in post.links if not is_noise_url(link)]
+        if links:
+            view["links"] = links[:max_links]
+        if len(links) > max_links:
+            view["links_omitted"] = len(links) - max_links
         if len(post.quotes) > len(post.embeds):
             reply = next((q for q in post.quotes if not any(e.startswith(q) for e in post.embeds)), "")
             if reply:
@@ -683,7 +745,7 @@ class LiveVoz:
             href = attribute(link, "href")
             match = re.search(r"^/[fs]/[^/]*?\.?(\d+)/", href)
             if match:
-                boxes.append((_text(link), match.group(1), urljoin(BASE_URL, href)))
+                boxes.append((node_text(link), match.group(1), urljoin(BASE_URL, href)))
         wanted = plain(name)
         tests: list[Callable[[tuple[str, str, str]], bool]] = [
             lambda b: wanted == b[1] or name.strip().rstrip("/") == b[2].rstrip("/"),

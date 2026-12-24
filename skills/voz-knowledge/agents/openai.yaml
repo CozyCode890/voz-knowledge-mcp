@@ -1,4 +1,0 @@
-interface:
-  display_name: "VOZ Knowledge"
-  short_description: "Archive, search, and synthesize VOZ forum knowledge"
-  default_prompt: "Use $voz-knowledge to read, archive, search, and turn VOZ forum threads into useful insight guides."

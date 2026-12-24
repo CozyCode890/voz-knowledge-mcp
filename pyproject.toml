@@ -24,8 +24,9 @@ ignore = [
 
 # Bugs this project has already had. Each message says what to use instead.
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
-"datetime.datetime.fromisoformat".msg = "Python 3.10 rejects VOZ's '+0700' offset. Use strptime with %z."
-"sqlite3.connect".msg = "Its context manager never closes the file, which locks it on Windows. Use ArchiveStore._connect."
+"datetime.datetime.fromisoformat".msg = "Python 3.10 rejects VOZ's '+0700' offset. Use parser.parse_time."
+"datetime.datetime.strptime".msg = "It fails on a time VOZ writes in another way. Use parser.parse_time, which gives None: unknown."
+"sqlite3.connect".msg = "Its context manager never closes the file, which locks it on Windows. Use storage.connect."
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["ANN", "S", "PLW1514"]
