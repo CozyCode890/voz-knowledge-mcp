@@ -7,7 +7,6 @@ import time
 import unicodedata
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from typing import TypedDict
 from urllib.parse import urlencode, urljoin
 
 import requests
@@ -17,6 +16,7 @@ from .crawler import NEEDS_BROWSER, VozCrawler, VozCrawlerError
 from .knowledge import is_noise_url
 from .models import (
     ArchivedMatch,
+    ChosenBox,
     FoundPost,
     IndexedThread,
     JsonDict,
@@ -24,12 +24,14 @@ from .models import (
     ParsedPost,
     PostView,
     SampledThread,
+    SearchExtras,
+    SearchResult,
     SearchSort,
     ThreadPage,
     TitleMatch,
     TitleMatches,
 )
-from .parser import BASE_URL, THREAD_RE, attribute, linked_place, node_text, parse_listing, plain, split_words, thread_id, thread_url
+from .parser import BASE_URL, THREAD_RE, attribute, linked_place, node_text, parse_listing, parse_time, plain, query_words, thread_id, thread_url
 from .title_index import TitleIndex
 
 VIETNAM_TIME = timezone(timedelta(hours=7))
@@ -75,7 +77,8 @@ SEARCH_STEPS = (
     "If you have neither tool, tell the user that the text of VOZ's posts could not be searched."
 )
 ARCHIVE_STEPS = (
-    "archived_posts holds posts read before on this computer whose text matches, the best one of each thread. "
+    "archived_posts holds posts read before on this computer whose text matches: the best one of each thread, for "
+    f"up to {MAX_ARCHIVED} of the archived_threads_matching. "
     "Where one fits the question, give its url to ask_voz as well, exactly as it is: that reads the page again as it is now. "
     "They come only from threads read before, so finding none there, or few, says nothing about VOZ. "
 )
@@ -95,16 +98,6 @@ NOT_IN_BOX_STEPS = (
     "First call search_voz again with more exact words, or without box. "
     "If that finds nothing either, search the text of all posts as follows. "
 )
-
-
-class Box(TypedDict):
-    box: str
-    box_id: str
-    box_url: str
-
-
-class ChosenBox(Box, total=False):
-    other_matching_boxes: list[Box]
 
 
 def _post_text(post: ParsedPost) -> str:
@@ -152,10 +145,8 @@ def heat(row: ListingRow, now: datetime) -> float:
     """Rank by replies and views per hour of age, fading out threads that have gone quiet."""
 
     def hours_since(value: str) -> float:
-        try:
-            return max((now - datetime.strptime(value, "%Y-%m-%dT%H:%M:%S%z")).total_seconds() / 3600, 0)
-        except (ValueError, TypeError):
-            return 24 * 365
+        seconds = parse_time(value)
+        return 24 * 365 if seconds is None else max((now.timestamp() - seconds) / 3600, 0)
 
     activity = row["replies"] + row["views"] / 100
     age, quiet = hours_since(row["started_at"]), hours_since(row["last_post_at"])
@@ -181,13 +172,16 @@ class LiveVoz:
         newer_than_days: int | None = None,
         title_only: bool = False,
         variants: list[str] | None = None,
-    ) -> JsonDict:
+    ) -> SearchResult:
         """Find threads by title in the local index and by text in the archive, and prepare the other ways to search inside posts."""
         query = (query or "").strip()
         if not query:
             raise ValueError("query is empty")
+        queries = [query, *(variants or [])]
+        query_words(queries)  # Refuses a search that has no words.
         params: dict[str, str | int] = {"keywords": query, "search_type": "post", "order": sort}
-        result: JsonDict = {"query": query}
+        extras: SearchExtras = {}
+        needs_search = True
         notes = []
         box_id = ""
         if newer_than_days:
@@ -200,25 +194,27 @@ class LiveVoz:
             except (VozCrawlerError, requests.RequestException):
                 notes.append(f"The box '{box}' could not be looked up, so search_url covers every box.")
             else:
-                result.update(chosen)
+                extras["box"], extras["box_id"], extras["box_url"] = chosen["box"], chosen["box_id"], chosen["box_url"]
+                if "other_matching_boxes" in chosen:
+                    extras["other_matching_boxes"] = chosen["other_matching_boxes"]
                 box_id = chosen["box_id"]
                 params.update({"c[nodes][0]": chosen["box_id"], "c[child_nodes]": 1})
-        queries = [query, *(variants or [])]
         found, index_notes = self._search_titles(queries, box_id, sort, newer_than_days)
-        if found is None:
-            result["needs_search"] = True
-            first_steps = ""
-        else:
-            result.update(found)
+        first_steps = ""
+        if found is not None:
+            needs_search = not found["threads"]
+            extras["titles_matching"], extras["threads"] = found["titles_matching"], found["threads"]
+            if "box_not_checked" in found:
+                extras["box_not_checked"] = found["box_not_checked"]
             first_steps = FOUND_STEPS if found["threads"] else NOT_IN_BOX_STEPS if found.get("box_not_checked") else NOT_FOUND_STEPS
         if not title_only:
-            result["archived_posts"] = archived = self._search_archive(queries, box_id, sort, newer_than_days)
+            archived = self._search_archive(queries, box_id, sort, newer_than_days)
+            extras["archived_threads_matching"] = len(archived)
+            extras["archived_posts"] = archived = archived[:MAX_ARCHIVED]
             if archived:
                 first_steps = ARCHIVE_STEPS + first_steps
             if box_id and any("box" not in match for match in archived):
                 notes.append("The archived posts without a box may be from another one.")
-        result["search_url"] = f"{BASE_URL}/search/search?{urlencode(params)}"
-        result["web_query"] = f"site:voz.vn/t {query}"
         if box or newer_than_days or title_only or sort != "relevance":
             notes.append(
                 "Web search does not apply box, sort, newer_than_days or title_only; search_url does. "
@@ -226,9 +222,15 @@ class LiveVoz:
                 "use your tool's own filters if it has any, and check the box and the post dates."
             )
         if notes or index_notes:
-            result["note"] = " ".join(index_notes + notes)
-        result["next_step"] = first_steps + SEARCH_STEPS
-        return result
+            extras["note"] = " ".join(index_notes + notes)
+        return {
+            "query": query,
+            "needs_search": needs_search,
+            **extras,
+            "search_url": f"{BASE_URL}/search/search?{urlencode(params)}",
+            "web_query": f"site:voz.vn/t {query}",
+            "next_step": first_steps + SEARCH_STEPS,
+        }
 
     def _search_titles(self, queries: list[str], box_id: str, sort: SearchSort, newer_than_days: int | None) -> tuple[TitleMatches | None, list[str]]:
         """Search the title index. The result is None while there is no index yet."""
@@ -240,7 +242,7 @@ class LiveVoz:
         if updated_at is None:
             how = "It is being built now, which takes about 3 minutes" if updating else "Build it with the update-index command"
             return None, [f"The index of VOZ thread titles is not ready. {how}; until then, follow next_step."]
-        newer_than = int((self._now() - timedelta(days=newer_than_days)).timestamp()) if newer_than_days else 0
+        newer_than = self._days_ago(newer_than_days)
         # A box filter can only be applied after the search, because the sitemap does not name the box.
         total, threads = self.index.search(queries, sort=sort, newer_than=newer_than, limit=500 if box_id else MAX_FOUND)
         notes = []
@@ -252,7 +254,6 @@ class LiveVoz:
         if self._now() - vietnam_time(updated_at) > timedelta(days=2):
             notes.append(f"The index of thread titles was last updated on {vietnam_time(updated_at).date()}, so newer threads are missing.")
         result: TitleMatches = {
-            "needs_search": not threads,
             "titles_matching": len(threads) if box_id else total,
             "threads": [_title_match(thread) for thread in threads],
         }
@@ -262,13 +263,13 @@ class LiveVoz:
 
     def _search_archive(self, queries: list[str], box_id: str, sort: SearchSort, newer_than_days: int | None) -> list[ArchivedMatch]:
         """Search the text of the posts read before. With a box, threads known to be in another one are left out."""
-        newer_than = (self._now() - timedelta(days=newer_than_days)).strftime("%Y-%m-%dT%H:%M:%S%z") if newer_than_days else ""
+        newer_than = self._days_ago(newer_than_days)
         threads: dict[str, list[FoundPost]] = {}  # By id: a renamed thread is archived once under each address.
         for post in self.crawler.store.find_posts(queries, sort, newer_than, in_text=True):
             if THREAD_RE.match(post["thread_url"]):  # Early versions archived a thread under any link that led to it.
                 threads.setdefault(thread_id(post["thread_url"]), []).append(post)
-        boxes = self.index.boxes_of(threads)
-        words = {word for query in queries for word in split_words(query)}
+        boxes = self.index.boxes_of(list(threads))
+        words = {word for group in query_words(queries) for word in group}
         matches: list[ArchivedMatch] = []
         for number, posts in threads.items():
             found_in, box = boxes.get(number, ("", ""))
@@ -286,8 +287,6 @@ class LiveVoz:
             if box:
                 match["box"] = box
             matches.append(match)
-            if len(matches) == MAX_ARCHIVED:
-                break
         return matches
 
     def _in_box(self, threads: list[IndexedThread], box_id: str) -> tuple[list[IndexedThread], int]:
@@ -319,7 +318,7 @@ class LiveVoz:
 
     def ask(self, query: str = "", urls: list[str] | None = None, box: str | None = None, max_threads: int = 3) -> JsonDict:
         if not urls:
-            return self.search(query, box=box)
+            return dict(self.search(query, box=box))
         links: dict[str, list[str]] = {}  # The links to each thread, by thread id, in the order given.
         threads: list[SampledThread] = []
         failed: list[dict[str, str]] = []
@@ -517,6 +516,10 @@ class LiveVoz:
 
     def _now(self) -> datetime:
         return datetime.now(VIETNAM_TIME)
+
+    def _days_ago(self, days: int | None) -> int:
+        """That time in seconds since 1970, or 0 for no limit."""
+        return int((self._now() - timedelta(days=days)).timestamp()) if days else 0
 
     def _get(self, url: str) -> str:
         """Fetch a public page, pausing between requests."""

@@ -8,8 +8,9 @@ import requests
 from tests.support import LiveTestCase, sample_page, sample_post
 from voz_knowledge_mcp.crawler import VozCrawlerError
 from voz_knowledge_mcp.live import MAX_BOX_LOOKUPS
+from voz_knowledge_mcp.parser import split_words
 from voz_knowledge_mcp.storage import connect
-from voz_knowledge_mcp.title_index import NEW_THREADS_URL, SITEMAP_URL, TitleIndex, parse_feed, slug_words
+from voz_knowledge_mcp.title_index import NEW_THREADS_URL, SITEMAP_URL, TitleIndex, parse_feed
 
 HOME = """<html id="XF"><h3 class="node-title"><a href="/f/may-tinh-xach-tay.47/">Máy tính xách tay</a></h3>
 <h3 class="node-title"><a href="/f/may-tinh-xach-tay.72/">Máy tính xách tay</a></h3></html>"""
@@ -71,7 +72,7 @@ class IndexTestCase(LiveTestCase):
             return self.index.update(self.voz._get)
 
     def found(self, *queries, **options):
-        return [int(thread["url"].rstrip("/").rpartition(".")[2]) for thread in self.index.search(queries, **options)[1]]
+        return [int(thread["url"].rstrip("/").rpartition(".")[2]) for thread in self.index.search(list(queries), **options)[1]]
 
 
 class SearchIndexTest(IndexTestCase):
@@ -80,8 +81,8 @@ class SearchIndexTest(IndexTestCase):
         self.update()
 
     def test_words_are_those_of_the_address(self):
-        self.assertEqual(slug_words("Điện thoại Galaxy S25+ (5.5G)"), ["dien", "thoai", "galaxy", "s25", "5", "5g"])
-        self.assertEqual(slug_words('"NEAR/2* OR -'), ["near", "2", "or"])
+        self.assertEqual(split_words("Điện thoại Galaxy S25+ (5.5G)"), ["dien", "thoai", "galaxy", "s25", "5", "5g"])
+        self.assertEqual(split_words('"NEAR/2* OR -'), ["near", "2", "or"])
 
     def test_every_word_must_match_in_any_order_and_without_accents(self):
         self.assertEqual(sorted(self.found("Pin Laptop")), [10, 12])
@@ -91,7 +92,7 @@ class SearchIndexTest(IndexTestCase):
         self.assertEqual(sorted(self.found("chai pin", "điện thoại", "laptop")), [10, 11, 12, 20])
 
     def test_text_that_looks_like_a_search_expression_is_plain_words(self):
-        for query in ('pin" OR laptop', "NOT pin", "slug:pin", "???", ""):
+        for query in ('pin" OR laptop', "NOT pin", "slug:pin"):
             self.assertEqual(self.found(query), [], query)
 
     def test_sort_and_age(self):

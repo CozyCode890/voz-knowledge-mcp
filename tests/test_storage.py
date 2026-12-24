@@ -3,6 +3,7 @@ import unittest
 
 from tests.support import SAMPLE_URL, ArchiveTestCase, sample_page, sample_post
 from voz_knowledge_mcp.models import AssetRow, FoundPost, PostRow, ThreadRow
+from voz_knowledge_mcp.title_index import TitleIndex
 
 
 class ArchiveStoreTest(ArchiveTestCase):
@@ -39,8 +40,10 @@ class ArchiveStoreTest(ArchiveTestCase):
         self.assertEqual([post["post_id"] for post in self.store.search_archive("pin")], ["10", "9"])
 
     def test_a_query_without_words_is_refused(self):
-        with self.assertRaisesRegex(ValueError, "no words"):
-            self.store.search_archive("%?")
+        # Nothing was searched, so an empty result would pass for "no match".
+        for search in (lambda: self.store.search_archive("%?"), lambda: TitleIndex(self.root / "titles.sqlite").search(["%?"])):
+            with self.assertRaisesRegex(ValueError, "no words"):
+                search()
 
     def test_rows_have_exactly_the_declared_fields(self):
         # The row types are cast from SQL results, so the type checker cannot see a column that is missing or misspelt.

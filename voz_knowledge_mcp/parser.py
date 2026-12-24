@@ -1,6 +1,7 @@
 import re
 import unicodedata
 from collections.abc import Iterable
+from datetime import datetime
 from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup, Tag
@@ -180,6 +181,22 @@ def plain(value: str) -> str:
 def split_words(text: str) -> list[str]:
     """The words of a text, without case or accents."""
     return re.findall(r"[^\W_]+", plain(text))
+
+
+def query_words(queries: list[str]) -> list[list[str]]:
+    """The words of each query, leaving out queries without any. If that leaves none, nothing can be searched: that is not the same as no match."""
+    groups = [words for query in queries if (words := split_words(query))]
+    if not groups:
+        raise ValueError("The query holds no words to search for.")
+    return groups
+
+
+def parse_time(value: str) -> int | None:
+    """Read a time as VOZ writes it into seconds since 1970, or None if it is missing or cannot be read."""
+    try:
+        return int(datetime.strptime(value, "%Y-%m-%dT%H:%M:%S%z").timestamp())  # noqa: TID251 - the one place that does it.
+    except ValueError:
+        return None
 
 
 def parse_count(value: str) -> int:

@@ -151,6 +151,14 @@ class SearchTest(LiveTestCase):
             with self.subTest(option):
                 self.assertIn("After a web search, apply them yourself", live.search("pin", **option)["note"])
 
+    def test_a_query_without_words_is_refused(self):
+        # Nothing was searched, so "no title matches" would be untrue.
+        bad: list[dict[str, Any]] = [{}, {"title_only": True}, {"variants": ["!"]}]
+        for options in bad:
+            with self.subTest(options), self.assertRaisesRegex(ValueError, "no words"):
+                self.live().search("???", **options)
+        self.assertIn("next_step", self.live().search("???", variants=["pin"]))
+
     def test_empty_query_is_refused(self):
         for call in ("search", "ask"):
             with self.assertRaisesRegex(ValueError, "query is empty"):
@@ -161,10 +169,10 @@ class ArchivedPostsTest(LiveTestCase):
     """What search_voz adds from the text of posts read before."""
 
     def save(self, thread: str, *posts: tuple[str, str, str], title: str = "Tư vấn mua máy") -> None:
-        """posts: (id, day of December 2026 or "" if unknown, text)."""
+        """posts: (id, day of December 2026, a whole time, or "" if unknown, text)."""
         page = sample_page(*(sample_post(number, text) for number, _day, text in posts), title=title, url=f"https://voz.vn/t/{thread}/")
         for post, (_number, day, _text) in zip(page.posts, posts, strict=True):
-            post.timestamp = f"2026-12-{day}T10:00:00+0700" if day else ""
+            post.timestamp = f"2026-12-{day}T10:00:00+0700" if day.isdecimal() else day
         self.store.save_thread_page(page, "live")
 
     def test_the_best_post_of_each_thread_comes_with_its_link(self):
@@ -209,6 +217,18 @@ class ArchivedPostsTest(LiveTestCase):
         with patch.object(live, "_now", return_value=datetime(2026, 12, 24, tzinfo=VIETNAM_TIME)):
             self.assertEqual(found(newer_than_days=10), ["21"])
 
+    def test_times_are_compared_as_times_and_not_as_text(self):
+        self.save("a.1", ("11", "Tháng một 5, 2020", "pin chai"))  # What the parser falls back to. As text, it comes after every date.
+        self.save("b.2", ("21", "2026-12-20T09:00:00+0700", "pin chai"))
+        self.save("c.3", ("31", "2026-12-20T03:30:00+0000", "pin chai"))  # 10:30 in Vietnam.
+        self.save("d.4", ("41", "2026-12-20T10:00:00+0700", "pin chai"))
+        live = self.live()
+        with patch.object(live, "_now", return_value=datetime(2026, 12, 24, tzinfo=VIETNAM_TIME)):
+            for days, expected in ((None, "3421"), (30, "342")):
+                with self.subTest(days):
+                    found = live.search("pin chai", newer_than_days=days)["archived_posts"]
+                    self.assertEqual("".join(match["url"].rpartition("-")[2][0] for match in found), expected)
+
     def test_an_unknown_date_is_left_out(self):
         self.save("a.1", ("11", "", "pin chai"))
         self.assertNotIn("posted_at", self.live().search("pin chai")["archived_posts"][0])
@@ -239,7 +259,8 @@ class ArchivedPostsTest(LiveTestCase):
     def test_the_list_is_limited(self):
         for number in range(1, MAX_ARCHIVED + 5):
             self.save(f"a.{number}", (str(number), "05", "pin chai"))
-        self.assertEqual(len(self.live().search("pin chai")["archived_posts"]), MAX_ARCHIVED)
+        result = self.live().search("pin chai")
+        self.assertEqual((len(result["archived_posts"]), result["archived_threads_matching"]), (MAX_ARCHIVED, MAX_ARCHIVED + 4))
 
     def test_ask_voz_reads_the_page_of_an_archived_post(self):
         self.save("a.1", ("99", "05", "pin chai"))
