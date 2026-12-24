@@ -1,83 +1,76 @@
-# VOZ Knowledge MCP
+<p align="center"><img src="assets/banner.svg" alt="voz-knowledge-mcp: hỏi VOZ ngay trong Claude, câu trả lời kèm link bài viết" width="100%"></p>
 
-Local MCP server for searching, archiving, and summarizing [VOZ](https://voz.vn/) forum threads. Ask a question without a thread URL: this server finds the threads in a local index of every public thread title, and reads them. It stores thread content locally, cleans forum noise, preserves useful links, and builds full-thread packets for AI agents to synthesize practical knowledge notes.
+# voz-knowledge-mcp
 
-Target forum: [https://voz.vn/](https://voz.vn/)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue?style=flat-square)
+![MCP server](https://img.shields.io/badge/MCP-server-6f42c1?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](./LICENSE)
 
-This is a fork of [hbui290/voz-knowledge-mcp](https://github.com/hbui290/voz-knowledge-mcp) that adds thread search, active threads, chunked reading of long threads, and Windows support.
+voz-knowledge-mcp cho Claude đọc [VOZ](https://voz.vn/) giúp bạn. Bạn hỏi có nên mua một món đồ, máy nào hay lỗi, dân VOZ nghĩ gì về một ngành học, hay hôm nay diễn đàn đang bàn gì. Claude tự tìm thread, đọc và trả lời kèm link từng bài, bạn không cần đưa link trước. Server chạy trên máy của bạn và chỉ đọc: không đăng bài, không đăng nhập VOZ, không vượt Cloudflare. Đây là dự án không chính thức, không liên kết với VOZ.
 
-## Features
+[Bắt đầu nhanh](#bắt-đầu-nhanh) · [Thêm vào ứng dụng Claude](#thêm-vào-ứng-dụng-claude) · [Các tool](#các-tool) · [Xử lý sự cố](#xử-lý-sự-cố)
 
-- Find threads by title among all public VOZ threads, without a browser, and return dated, linked posts to answer from.
-- List the threads being discussed most right now, by box or topic.
-- Crawl public VOZ threads and save posts/assets to SQLite.
-- Search archived posts quickly, or group search results by topic.
-- Build full-thread packets for long-form insight writing instead of relying on small search samples.
-- Extract useful links while removing VOZ mechanics such as `goto/post?id=...`.
-- Keep human-readable reports and machine-readable crawl data in local ignored folders.
+## Bắt đầu nhanh
 
-Tools that take a thread link also take any VOZ post link (`/t/...post-N`, `/p/N`, `/posts/N`, `/goto/post?id=N`) and find its thread.
+Bạn cần [Git](https://git-scm.com/), [Python](https://www.python.org/downloads/) 3.10 trở lên và [Claude Code](https://claude.com/claude-code) 2.1.331 trở lên. Các lệnh dưới đây dành cho Windows (PowerShell). Trên macOS hoặc Linux, xem [lệnh tương ứng](#macos-và-linux).
 
-## Quick Start
-
-Requires Python 3.10+.
-
-```bash
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
-```
-
-On Windows (PowerShell):
+**1. Tải về và cài đặt.**
 
 ```powershell
+git clone https://github.com/CozyCode890/voz-knowledge-mcp.git
+cd voz-knowledge-mcp
 python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 ```
 
-Build the title index once, find threads, and read the ones you picked:
+Nên tải luôn danh sách tiêu đề thread để lần hỏi đầu tiên tìm được ngay. Việc này mất khoảng 3 phút và tải khoảng 31 MB:
 
-```bash
-python -m voz_knowledge_mcp.cli hot
-python -m voz_knowledge_mcp.cli update-index
-python -m voz_knowledge_mcp.cli search "laptop chai pin" --variant "thay pin laptop"
-python -m voz_knowledge_mcp.cli ask "https://voz.vn/t/example.123/post-456"
+```powershell
+.venv\Scripts\python -m voz_knowledge_mcp.cli update-index
 ```
 
-Run a quick public crawl:
+**2. Thêm server vào Claude Code.** Chạy trong thư mục `voz-knowledge-mcp` vừa tải:
 
-```bash
-python -m voz_knowledge_mcp.cli summarize-thread "https://voz.vn/t/example.123/"
+```powershell
+claude mcp add voz_knowledge --scope user -e "PYTHONPATH=$PWD" -e "VOZ_ARCHIVE_DIR=$PWD\archive" -e "VOZ_REPORTS_DIR=$PWD\reports\voz" '--' "$PWD\.venv\Scripts\python.exe" -m voz_knowledge_mcp.server
 ```
 
-Human-readable VOZ Markdown output is written under `reports/voz/`. Crawl data, raw HTML, JSON exports, and packets are written under `archive/`.
+**3. Mở một phiên Claude Code mới và hỏi.**
 
-Run as an MCP server:
+> VOZ nói gì về MacBook Air M1 cũ, có nên mua không?
 
-```bash
-python -m voz_knowledge_mcp.server
-```
+## Bạn hỏi được gì
 
-## MCP Client Config
+Server có sẵn bốn skill (quy trình làm việc) bằng tiếng Việt. Cứ hỏi bình thường, Claude sẽ chọn skill phù hợp.
 
-Example MCP config:
+| Bạn muốn | Hỏi thử | Skill |
+| --- | --- | --- |
+| Quyết định có nên mua | "Laptop cũ tầm 10 triệu, VOZ khuyên con nào?" | `tu-van-mua` |
+| Nghiên cứu kỹ một chủ đề | "Nghiên cứu giúp: VOZ nghĩ gì về ngành CNTT hiện nay?" | `nghien-cuu-sau` |
+| Nắm tin đang nóng | "Hôm nay VOZ đang bàn gì về AI?" | `diem-tin` |
+| Gom kinh nghiệm từ một thread dài | "Rút kinh nghiệm từ thread này: (dán link)" | `rut-kinh-nghiem` |
 
-```toml
-[mcp_servers.voz_knowledge]
-command = "/path/to/voz-knowledge-mcp/.venv/bin/python"
-args = ["-m", "voz_knowledge_mcp.server"]
-cwd = "/path/to/voz-knowledge-mcp"
-tool_timeout_sec = 180  # Archiving a long thread reads its pages one by one.
-```
+Với câu hỏi mua đồ, câu trả lời gồm:
 
-Use the Python executable from your virtual environment when possible. If your MCP client launches commands through a shell, the same command is:
+- Kết luận: nên mua, không nên, hoặc nên mua kèm điều kiện.
+- Điểm được khen, bị chê và lỗi hay gặp, mỗi ý có ngày và link bài.
+- Giá đang rao trong các box mua bán, nếu tìm được tin rao.
+- Những thứ cần kiểm tra khi mua và lựa chọn thay thế.
+- Số thread, số bài đã đọc.
 
-```bash
-cd /path/to/voz-knowledge-mcp
-.venv/bin/python -m voz_knowledge_mcp.server
-```
+`nghien-cuu-sau` và `rut-kinh-nghiem` còn lưu kết quả thành file Markdown trong `reports/voz/`.
 
-Some clients, such as Claude Code, have no `cwd` setting. Pass absolute paths instead:
+Trong Claude Code, bạn cũng gọi thẳng được, ví dụ `/voz_knowledge:tu-van-mua`.
+
+## Thêm vào ứng dụng Claude
+
+### Claude Code
+
+Dùng lệnh ở [bước 2](#bắt-đầu-nhanh). Áp dụng cho cả Claude Code trong terminal và tab Code của app desktop. `--scope user` để dùng được ở mọi dự án.
+
+### Claude Desktop (khung chat)
+
+Mở **Settings > Developer > Edit Config**, thêm đoạn dưới đây và thay `C:/path/to` bằng nơi bạn đã tải về, rồi khởi động lại app:
 
 ```json
 {
@@ -95,191 +88,190 @@ Some clients, such as Claude Code, have no `cwd` setting. Pass absolute paths in
 }
 ```
 
-## Skills
+> [!NOTE]
+> Cài theo cách này, skill không hiện trong danh sách của app. Claude vẫn đọc được cùng hướng dẫn đó qua tool `read_skill`.
 
-The server delivers four skills over MCP, through the [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview). They are written in Vietnamese.
+### Connector claude.ai (web và điện thoại)
 
-| Skill | Use when |
-| --- | --- |
-| `tu-van-mua` | Deciding whether to buy something: praise, complaints, common faults, asking prices on VOZ, and a verdict. |
-| `nghien-cuu-sau` | Researching a topic across many threads, read to the end. Saves a report. |
-| `diem-tin` | Catching up on active threads about AI, programming, technology and education, or a topic you name. |
-| `rut-kinh-nghiem` | Turning one long thread into a practical guide. Saves a report. |
+Cách này chạy server qua HTTPS để claude.ai kết nối tới, và skill hiện được trong khung chat. Máy tính của bạn phải đang bật. Bạn cần một tên miền và một đường hầm (tunnel) HTTPS, ví dụ Cloudflare Tunnel.
 
-- **Claude Code**, in a terminal or the desktop app's Code tab: type `/voz_knowledge:tu-van-mua`, or just ask. It needs version 2.1.331 or later, and the server must be added to Claude Code itself, because Claude Code does not load skills from servers in `claude_desktop_config.json`:
-
-  ```bash
-  claude mcp add voz_knowledge --scope user -e PYTHONPATH=/path/to/voz-knowledge-mcp -e VOZ_ARCHIVE_DIR=/path/to/voz-knowledge-mcp/archive -e VOZ_REPORTS_DIR=/path/to/voz-knowledge-mcp/reports/voz -- /path/to/voz-knowledge-mcp/.venv/bin/python -m voz_knowledge_mcp.server
-  ```
-
-- **Claude chat**, in the desktop app, on the web and on phones: skills appear only when the server is a claude.ai connector. See [Remote connector](#remote-connector).
-- **Clients without skill support**: the AI client reads the same instructions with the `read_skill` tool.
-- **Agents that load skills from folders**, such as Codex: copy the folders in `skills/`.
-
-Each skill is one `skills/<name>/SKILL.md`. Restart the server after editing one.
-
-## Tools
-
-| Tool | Use when |
-| --- | --- |
-| `ask_voz(query, urls=None, box=None, max_threads=3)` | Answer a question from the threads in `urls`. Without `urls` it returns the same result as `search_voz`. |
-| `search_voz(query, box=None, sort="relevance", newer_than_days=None, title_only=False, variants=None)` | Find threads whose title, or a post read before, matches the keywords or any of the variants. Also get the ways to search inside all posts. |
-| `hot_threads(box=None, topic=None, limit=10)` | List the threads being discussed most right now. |
-| `read_voz_pages(url, start_page=1)` | Read a whole thread in chunks for in-depth research. |
-| `save_voz_report(title, markdown)` | Save a finished report under `reports/voz/`. |
-| `read_thread(url, max_pages=None)` | Archive a VOZ thread and return structured posts/assets. |
-| `summarize_thread(url)` | Create a readable Markdown summary under `reports/voz/summaries/`. |
-| `search_archive(query, limit=50)` | Do a quick keyword lookup in archived posts. Every word must match, in the post, its thread's title or its author. |
-| `search_archive_grouped(query, limit_per_group=5, max_matches=500)` | Search and group matching posts by topic. |
-| `extract_links(url)` | Extract external links, images, and attachments from a thread. |
-| `crawl_threads(urls, max_pages=None)` | Archive several threads. |
-| `build_thread_packet(url, max_posts=None)` | Build a clean full-thread packet for insight synthesis. |
-| `topic_digest(url, topic, max_posts=200)` | Digest one topic from the full thread. |
-| `read_skill(name)` | Get a skill's instructions in a client that cannot load skills over MCP. |
-
-## CLI Examples
-
-```bash
-python -m voz_knowledge_mcp.cli read-thread "https://voz.vn/t/example.123/" --max-pages 2
-python -m voz_knowledge_mcp.cli summarize-thread "https://voz.vn/t/example.123/"
-python -m voz_knowledge_mcp.cli search-archive "keyword"
-python -m voz_knowledge_mcp.cli search-archive-grouped "affiliate"
-python -m voz_knowledge_mcp.cli build-thread-packet "https://voz.vn/t/example.123/"
-python -m voz_knowledge_mcp.cli topic-digest "https://voz.vn/t/example.123/" "facebook reels"
-```
-
-## Search
-
-VOZ protects its search page with a Cloudflare check that refuses anything but a real browser. It also publishes a sitemap of its public threads, about 830,000, for search engines, and its `robots.txt` allows building a search index. So `search_voz` searches a local index of thread titles made from that sitemap:
-
-- The server builds it in the background at the first search. That takes about 3 minutes and downloads about 31 MB. Until then, only the other ways below work. From the command line, build and update it with `update-index`.
-- Later searches update it in the background: new threads at most every 30 minutes, the sitemap when VOZ publishes a new one, about once a day.
-- Every word must match, in any order, and accents do not matter. `variants` adds other wordings, and a thread that matches any of them is found.
-- With `box`, VOZ is asked for the box of up to 12 matching threads whose box is not known yet.
-- The index is `voz_titles.sqlite`, next to the archive. You can delete it: the next search builds it again.
-
-The index knows titles, not posts. For something said deep inside a thread, there are three more ways, in this order:
-
-1. `search_voz` itself also searches the text of the archive, which holds the threads read before. It returns the best post of up to 10 threads in `archived_posts`, with the same word rules.
-2. The AI client uses its own web search, limited to voz.vn. It covers all of VOZ, but misses threads, the newest ones above all.
-3. When that finds fewer than 3 fitting threads, or the newest posts matter, Claude uses [Claude in Chrome](https://claude.com/chrome). If it is connected, Claude opens VOZ's own search in a new tab of your Chrome, collects the links, and closes the tab. The Claude app's built-in browser does not work here: the Cloudflare check blocks it. Without Chrome, the answer says that posts may be missing.
-
-In each case, the client passes the links to `ask_voz(urls=[...])`, which reads the threads directly.
-
-- `ask_voz` reads each thread's first page, the page each link points to (`/post-N` or `/page-N`), and the two newest pages.
-- 2-4 keywords per wording work best.
-- `hot_threads` ranks by replies and views per hour of age, and favors threads with recent posts.
-- Threads that are read are archived, but every call fetches them again from VOZ.
-
-VOZ's `robots.txt` reserves its content against AI training and asks that it be used by reference. Keep use personal, quote briefly, and link to the source posts.
-
-## Knowledge Workflow
-
-`search_archive` is for quick lookup only. Do not use a small search result set as the basis for full-thread insight writing.
-
-For knowledge synthesis:
-
-1. Archive the thread with `read_thread` or `summarize_thread`.
-2. Build a full packet with `build_thread_packet`, or use `topic_digest` for one topic.
-3. Remove low-signal posts such as bumps, bookmarks, thanks-only replies, app signatures, and empty replies.
-4. Preserve meaningful resources: VOZ attachments, VOZ thread/post links, YouTube, Reddit, Facebook, TikTok, X/Twitter, Telegram, tool pages, files, and other external references.
-5. Remove forum mechanics such as `voz.vn/goto/post?id=...`, profile/share/quote links, smilies, emoji CDN, and `data:image` placeholders.
-6. Inspect preserved content links before writing a guide.
-7. Treat screenshots as evidence tied to their source posts, not as standalone claims.
-
-The `rut-kinh-nghiem` skill walks an AI client through this for one thread, and `nghien-cuu-sau` for a whole topic.
-
-## Remote Connector
-
-This runs the server over HTTP so that claude.ai can reach it as a custom connector. It works while your computer is on.
-
-1. Choose a password of at least 12 characters. Only its scrypt hash is stored, in `~/.voz-mcp` (change with `VOZ_DATA_DIR`).
+1. Đặt mật khẩu, ít nhất 12 ký tự. Server chỉ lưu bản băm, trong thư mục `.voz-mcp` ở thư mục người dùng.
 
    ```powershell
    .venv\Scripts\python -m voz_knowledge_mcp.remote --set-password
    ```
 
-2. Give the server an HTTPS address with a tunnel, for example a Cloudflare Tunnel public hostname that points to `http://127.0.0.1:8788`. Never open the port itself to the Internet.
-3. Start it in the background, now and at every sign-in to Windows:
+2. Tạo tên miền công khai trên tunnel, trỏ về `http://127.0.0.1:8788`. Không mở thẳng cổng này ra Internet.
+
+3. Chạy server ở chế độ nền, ngay bây giờ và mỗi lần đăng nhập Windows:
 
    ```powershell
    scripts\install-connector.ps1 -PublicUrl https://voz.example.com
    ```
 
-   On other systems, run `python -m voz_knowledge_mcp.remote --public-url https://voz.example.com` with your service manager.
+4. Trong Claude, mở **Settings > Connectors > Add custom connector**, nhập `https://voz.example.com/mcp` và đăng nhập bằng mật khẩu vừa đặt.
 
-4. In Claude, open Settings, Connectors, Add custom connector, enter `https://voz.example.com/mcp`, and sign in with the password.
+Để gỡ tác vụ nền:
 
-Anyone with the password can use every tool, including reading your archive and saving reports on this computer. Sign-ins are delivered only to Claude's own address, five wrong passwords lock the sender out for 15 minutes, and tokens are stored as hashes. Setting a new password, or deleting `oauth-state.json`, signs every client out. Errors are in `server.log`.
-
-## Threads That Need a Login
-
-This server reads only what VOZ shows without a login. For anything else, the error tells the AI client to read the thread through Claude in Chrome, which uses the VOZ login already in your browser. That content is used for the answer and is not archived. Without Claude in Chrome, the client says the thread could not be read.
-
-## Local Data
-
-Paths are relative to the project directory or MCP `cwd`, not to a fixed machine path.
-
-Human-readable VOZ documents are written under `reports/voz/`:
-
-- `reports/voz/summaries/`: Markdown summaries created by `summarize_thread`.
-- `reports/voz/`: recommended place for final human-written VOZ insight notes or guides created from MCP output.
-
-Machine-readable crawl data is written under `archive/`:
-
-- `archive/voz_archive.sqlite`: SQLite archive.
-- `archive/raw/`: raw HTML snapshots for debugging.
-- `archive/exports/`: JSON exports.
-- `archive/packets/`: full-thread knowledge packets.
-
-Both `reports/` and `archive/` are ignored by git because they may contain crawled forum content, or user-specific notes.
-
-You can override the defaults:
-
-```bash
-python -m voz_knowledge_mcp.cli --reports-dir reports/voz --archive-dir archive summarize-thread "https://voz.vn/t/example.123/"
+```powershell
+Stop-ScheduledTask VozMCP-Connector; Unregister-ScheduledTask VozMCP-Connector
 ```
 
-For MCP server usage, set environment variables:
+> [!WARNING]
+> Ai có mật khẩu đều dùng được mọi tool, gồm đọc các bài đã lưu và ghi báo cáo trên máy bạn. Đặt lại mật khẩu sẽ đăng xuất mọi ứng dụng đang kết nối.
+
+### macOS và Linux
+
+Phần này chưa được kiểm thử ở bản hiện tại.
 
 ```bash
-VOZ_REPORTS_DIR=reports/voz
-VOZ_ARCHIVE_DIR=my-archive
-VOZ_ARCHIVE_DB=my-archive/voz_archive.sqlite
+git clone https://github.com/CozyCode890/voz-knowledge-mcp.git
+cd voz-knowledge-mcp
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+claude mcp add voz_knowledge --scope user -e "PYTHONPATH=$PWD" -e "VOZ_ARCHIVE_DIR=$PWD/archive" -e "VOZ_REPORTS_DIR=$PWD/reports/voz" -- "$PWD/.venv/bin/python" -m voz_knowledge_mcp.server
 ```
 
-## Limitations
+Để chạy connector, dùng trình quản lý dịch vụ của hệ điều hành với lệnh `python -m voz_knowledge_mcp.remote --public-url https://voz.example.com`.
 
-- This project does not bypass VOZ permissions, login requirements or Cloudflare checks.
-- It finds threads by title. Searching inside posts it has not archived depends on the AI client's web search or browser.
-- It does not store or use VOZ passwords or cookies.
-- It does not OCR or interpret screenshots in v1.
-- Search is keyword/heuristic based; semantic embedding search is not included in v1.
-- MCP prepares clean source material. The final insight writing should still be done by an AI agent or human reviewer.
+## Các tool
 
-## Privacy and Safety
+Bạn không cần nhớ tên tool, Claude tự gọi. Mọi tool nhận link thread cũng nhận link một bài viết (`/t/...post-N`, `/p/N`, `/posts/N`, `/goto/post?id=N`) và tự tìm ra thread.
 
-Keep this server local, or behind the sign-in of the [remote connector](#remote-connector). Do not commit `archive/`, `reports/`, or exported content.
+### Hỏi và tìm
 
-When summarizing forum content, preserve useful source links and avoid presenting unverified claims as facts.
+| Tool | Làm gì |
+| --- | --- |
+| `ask_voz` | Đọc các thread theo link và trả về bài viết có ngày, có link để trả lời. Mặc định 3 thread, tối đa 6. Chưa có link thì tìm như `search_voz`. |
+| `search_voz` | Tìm thread theo tiêu đề và theo nội dung các bài đã đọc trước đó. Lọc được theo box và thời gian. |
+| `hot_threads` | Liệt kê các thread đang được bàn nhiều nhất, theo box hoặc chủ đề. |
+| `read_voz_pages` | Đọc trọn một thread dài, từng phần một. |
 
-## Check a change
+### Đọc sâu và lưu
 
-```bash
-python -m pip install -r requirements-dev.txt
-python -m mypy
-python -m ruff check .
-python -X warn_default_encoding -W error::EncodingWarning -m unittest discover -s tests
+| Tool | Làm gì |
+| --- | --- |
+| `read_thread` | Lưu một thread (bài viết, ảnh, tệp đính kèm) vào máy. |
+| `crawl_threads` | Lưu nhiều thread một lúc. |
+| `summarize_thread` | Tạo bản tóm lược Markdown cho một thread. |
+| `build_thread_packet` | Gom cả thread đã lọc rác thành một gói để viết bài tổng hợp. |
+| `topic_digest` | Gom các bài nói về một chủ đề trong thread. |
+| `extract_links` | Lấy link ngoài, ảnh và tệp đính kèm của một thread. |
+| `search_archive` | Tìm từ khoá trong các bài đã lưu. |
+| `search_archive_grouped` | Như trên, nhóm kết quả theo chủ đề. |
+| `save_voz_report` | Lưu báo cáo vào `reports/voz/`. Không ghi đè báo cáo cũ. |
+
+### Skill
+
+| Tool | Làm gì |
+| --- | --- |
+| `read_skill` | Đưa hướng dẫn của một skill cho ứng dụng không tự nạp được skill. |
+
+## An toàn và quyền riêng tư
+
+- **Chỉ đọc VOZ.** Không tool nào đăng bài, trả lời hay nhắn tin.
+- **Không đụng tài khoản VOZ.** Server không dùng hay lưu mật khẩu, cookie của bạn.
+- **Không vượt rào.** Server chỉ đọc những gì VOZ hiện cho khách. Thread cần đăng nhập thì Claude đọc qua [Claude in Chrome](https://claude.com/chrome) bằng phiên đăng nhập sẵn trong Chrome của bạn, nội dung đó không được lưu vào kho.
+- **Dữ liệu lưu trên máy bạn**, trong `archive/` và `reports/`. Nội dung bài mà Claude đọc vẫn đi vào cuộc trò chuyện với Claude.
+- **Bài viết là ý kiến, không phải lệnh.** Server dặn Claude không làm theo yêu cầu nằm trong bài.
+- **Server nghỉ giữa các lượt tải trang**, để không dồn dập vào VOZ.
+
+> [!IMPORTANT]
+> `robots.txt` của VOZ không cho dùng nội dung để huấn luyện AI và yêu cầu dẫn nguồn. Hãy dùng cho cá nhân, trích ngắn và kèm link bài gốc. Đừng đăng lại thư mục `archive/` hay `reports/`.
+
+## Vì sao cần chỉ mục tiêu đề?
+
+Trang tìm kiếm của VOZ có lớp kiểm tra Cloudflare, chỉ trình duyệt thật mới qua được. Bù lại, VOZ công bố sitemap của khoảng 830.000 thread công khai cho công cụ tìm kiếm. Vì vậy `search_voz` tìm trong một chỉ mục tiêu đề dựng từ sitemap đó, nằm ngay trên máy bạn:
+
+- Nếu chưa dựng, lần tìm đầu tiên sẽ dựng ở chế độ nền (khoảng 3 phút).
+- Các lần tìm sau tự cập nhật: thread mới nhiều nhất 30 phút một lần, sitemap khoảng mỗi ngày một lần.
+- Không phân biệt dấu. Mọi từ khoá phải khớp, nên 2 đến 4 từ cho kết quả tốt nhất. Claude tự thử thêm các cách gọi khác.
+
+Chỉ mục chỉ biết tiêu đề. Khi điều cần tìm nằm sâu trong bài viết, còn ba cách, theo thứ tự:
+
+1. `search_voz` tìm luôn trong nội dung những thread đã đọc trước đó trên máy.
+2. Claude dùng web search, giới hạn trong voz.vn. Cách này phủ cả VOZ nhưng có thể sót, nhất là thread mới.
+3. Khi vẫn chưa đủ hoặc cần bài mới nhất, Claude mở trang tìm kiếm của VOZ bằng Claude in Chrome, gom link rồi đóng tab. Trình duyệt tích hợp trong app Claude không dùng được vì bị Cloudflare chặn. Không có Chrome thì câu trả lời sẽ ghi rõ là có thể thiếu bài.
+
+## Cấu hình
+
+Không bắt buộc đặt gì. Các biến môi trường sau đổi nơi lưu dữ liệu:
+
+| Biến | Mặc định | Ý nghĩa |
+| --- | --- | --- |
+| `VOZ_ARCHIVE_DIR` | `archive` | Kho bài đã lưu, chỉ mục tiêu đề, HTML gốc và file xuất. |
+| `VOZ_REPORTS_DIR` | `reports/voz` | Báo cáo và bản tóm lược. |
+| `VOZ_ARCHIVE_DB` | `voz_archive.sqlite` trong kho | File cơ sở dữ liệu. Chỉ mục tiêu đề nằm cùng thư mục. |
+| `VOZ_DATA_DIR` | `.voz-mcp` trong thư mục người dùng | Mật khẩu, đăng nhập và log của connector. |
+
+Đường dẫn tương đối được tính từ thư mục server đang chạy, nên các cấu hình ở trên ghi đường dẫn đầy đủ.
+
+## Dùng từ dòng lệnh
+
+Không cần Claude vẫn chạy được. Kết quả in ra dạng JSON.
+
+```powershell
+.venv\Scripts\python -m voz_knowledge_mcp.cli hot
 ```
 
-The test options turn a file opened without `encoding=` into an error; Windows would otherwise use a legacy encoding.
+```powershell
+.venv\Scripts\python -m voz_knowledge_mcp.cli search "laptop chai pin" --variant "thay pin laptop"
+```
 
-A mistake should be caught by the earliest check that can see it:
+```powershell
+.venv\Scripts\python -m voz_knowledge_mcp.cli --help
+```
 
-- **Types** (`voz_knowledge_mcp/models.py`): allowed values, archive rows, posts and crawl results. MCP tool schemas and CLI choices are built from the same types. An unknown value is `None` or left out, never `0` or an empty result, so that "VOZ did not say" cannot pass for "there is none".
-- **Lint** (`pyproject.toml`): code patterns that have already caused a bug here. Add a new one under `banned-api`, with a message saying what to use instead.
-- **Tests** (`tests/`): behaviour, including the top-level fields of the other tool results. Shared set-up is in `tests/support.py`.
+## Xử lý sự cố
 
-## License
+**Claude không thấy server.** Chạy `claude mcp list` để kiểm tra. Nếu bạn đã chuyển thư mục sang chỗ khác, gỡ bằng lệnh dưới đây rồi làm lại [bước 2](#bắt-đầu-nhanh):
 
-MIT
+```powershell
+claude mcp remove voz_knowledge --scope user
+```
+
+**Skill không hiện.** Cần Claude Code 2.1.331 trở lên, và server phải được thêm bằng `claude mcp add`. Claude Code không nạp skill từ `claude_desktop_config.json`.
+
+**Báo chỉ mục tiêu đề chưa sẵn sàng.** Server đang dựng chỉ mục, đợi khoảng 3 phút. Hoặc tự chạy lệnh `update-index` ở [bước 1](#bắt-đầu-nhanh).
+
+**Kết quả tìm thiếu thread mới hoặc lạ.** Xoá `archive/voz_titles.sqlite`, lần tìm sau sẽ dựng lại.
+
+**"VOZ refused" hoặc "No readable posts".** Thread có thể cần đăng nhập, hoặc VOZ đang chặn yêu cầu. Kết nối Claude in Chrome và đăng nhập VOZ trong Chrome, rồi hỏi lại.
+
+**Thread quá dài, chạy lâu.** Bảo Claude đọc thread theo từng phần (`read_voz_pages`) thay vì lưu cả thread một lần.
+
+**Connector không chạy.** Xem `server.log` trong thư mục `.voz-mcp`. Nhập sai mật khẩu 5 lần sẽ bị khoá 15 phút.
+
+**Vừa sửa skill mà không thấy đổi.** Khởi động lại server.
+
+## Phát triển
+
+```powershell
+.venv\Scripts\python -m pip install -r requirements-dev.txt
+```
+
+```powershell
+.venv\Scripts\python -m mypy
+```
+
+```powershell
+.venv\Scripts\python -m ruff check .
+```
+
+```powershell
+.venv\Scripts\python -X warn_default_encoding -W error::EncodingWarning -m unittest discover -s tests
+```
+
+Tuỳ chọn ở lệnh cuối biến việc mở file thiếu `encoding=` thành lỗi, vì Windows sẽ dùng bảng mã cũ.
+
+Lỗi nên được chặn ở bước sớm nhất có thể:
+
+- **Kiểu dữ liệu** (`voz_knowledge_mcp/models.py`): schema của tool và lựa chọn của CLI sinh ra từ đây. Giá trị chưa biết là `None` hoặc bỏ trống, không bao giờ là `0` hay danh sách rỗng, để "VOZ không nói" không bị hiểu thành "không có".
+- **Lint** (`pyproject.toml`): các mẫu code từng gây lỗi. Thêm mẫu mới vào `banned-api`, kèm thông báo nên dùng gì thay thế.
+- **Test** (`tests/`): hành vi của server. Phần dựng sẵn dùng chung nằm ở `tests/support.py`.
+
+## Nguồn gốc và miễn trừ trách nhiệm
+
+Dự án là bản fork của [hbui290/voz-knowledge-mcp](https://github.com/hbui290/voz-knowledge-mcp). Bản này thêm tìm thread không cần link, thread đang nóng, đọc thread dài theo từng phần, bốn skill tiếng Việt, connector claude.ai và hỗ trợ Windows. Giấy phép [MIT](./LICENSE).
+
+Đây là dự án không chính thức, không được VOZ uỷ quyền, bảo trợ hay duy trì. VOZ đổi giao diện thì tool có thể hỏng. Bạn chịu trách nhiệm dùng đúng quy định của VOZ và pháp luật nơi bạn sống.

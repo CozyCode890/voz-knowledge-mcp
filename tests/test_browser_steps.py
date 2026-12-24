@@ -34,7 +34,7 @@ class BrowserStepsTest(unittest.TestCase):
     def test_web_search_comes_before_chrome_everywhere(self):
         readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
         texts = {name: self.texts[name] for name in ("instructions", "search_voz", "SEARCH_STEPS")}
-        texts["README"] = readme.partition("\n## Search\n")[2].partition("\n## ")[0]
+        texts["README"] = readme.partition("\n## Vì sao cần chỉ mục tiêu đề?\n")[2].partition("\n## ")[0]
         for name, text in texts.items():
             with self.subTest(name):
                 self.assertLess(text.lower().index("web search"), text.index("Claude in Chrome"))
