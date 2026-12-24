@@ -29,6 +29,7 @@ from .parser import (
     parse_listing,
     parse_time,
     plain,
+    split_words,
     thread_id,
     thread_url,
 )
@@ -42,6 +43,7 @@ POSTS_PER_PAGE = 20
 RESULT_CHARS = 36_000
 # Buy/sell boxes hold listings rather than opinions, so questions read them last.
 TRADE_BOX_IDS = {"68", "72", "76", "77", "78", "79", "80", "81", "82"}
+THIN_REPLIES = 3  # A thread with fewer replies than this is mostly a question nobody answered.
 CHUNK_SECONDS = 40
 MAX_POST_LINKS = 10
 MAX_POST_LINKS_FULL = 60  # Reading a whole thread: guides list many links in one post.
@@ -192,6 +194,14 @@ def heat(row: ListingRow, now: datetime) -> float:
     activity = row["replies"] + row["views"] / 100
     age, quiet = hours_since(row["started_at"]), hours_since(row["last_post_at"])
     return activity / math.pow(age + 2, 1.2) * math.pow(0.5, quiet / 6)
+
+
+def reading_order(thread: SearchThread, words: set[str]) -> tuple[bool, int]:
+    """Sort key for the threads worth reading: answered ones first, then those whose title holds more of the search words.
+
+    VOZ shows the number of replies only when the opening post matched. Sale listings are useful without any reply."""
+    thin = thread["box_id"] not in TRADE_BOX_IDS and thread.get("replies", THIN_REPLIES) < THIN_REPLIES
+    return thin, -len(words & set(split_words(thread["title"])))
 
 
 class BrowserSession:
@@ -447,8 +457,8 @@ class LiveVoz:
             if not result["ok"]:
                 return result
             targets = result.pop("threads")
-            if not box:
-                targets.sort(key=lambda thread: thread["box_id"] in TRADE_BOX_IDS)
+            words = set(split_words(query))
+            targets.sort(key=lambda thread: (not box and thread["box_id"] in TRADE_BOX_IDS, *reading_order(thread, words)))
         chosen, skipped = targets[:max_threads], targets[max_threads:]
         threads: list[SampledThread] = []
         for target in chosen:

@@ -23,8 +23,8 @@ HOME = """<html id="XF">
 <h3 class="node-title"><a href="/f/may-tinh-xach-tay.72/">Máy tính xách tay</a></h3></html>"""
 
 
-def hit(path, box="/f/may-tinh-xach-tay.47/", extra="Chủ đề"):
-    return f"""<div class="contentRow"><h3 class="contentRow-title"><a href="{path}"><span class="label">thắc mắc</span> Pin <em>laptop</em></a></h3>
+def hit(path, box="/f/may-tinh-xach-tay.47/", extra="Chủ đề", title="Pin <em>laptop</em>"):
+    return f"""<div class="contentRow"><h3 class="contentRow-title"><a href="{path}"><span class="label">thắc mắc</span> {title}</a></h3>
     <div class="contentRow-snippet">pin trâu</div><div class="contentRow-minor"><a class="username">an</a> {extra}
     <time datetime="2026-12-18T18:40:33+0700"></time> <a href="{box}">Box</a></div></div>"""
 
@@ -241,6 +241,29 @@ class AskTest(LiveTestCase):
         self.assertEqual(ids, sorted(ids))
         self.assertGreater(thread["posts_omitted"], 0)
         self.assertLessEqual(sum(len(post["text"]) for post in thread["posts"]), RESULT_CHARS)
+
+    def read_first(self, query, *hits, box=None):
+        live = self.live(lambda url: HOME if url.endswith("voz.vn/") else thread_page(1, 1), FakeBrowser(search_page(*hits)))
+        return live.ask(query, box=box, max_threads=1)["threads"][0]["url"]
+
+    def test_unanswered_threads_are_read_last(self):
+        for replies in (0, 1, 2):
+            with self.subTest(replies=replies):
+                thin = hit("/t/it.1/", extra=f"Chủ đề Trả lời: {replies}")
+                self.assertEqual(self.read_first("pin", thin, hit("/t/nhieu.2/", extra="Chủ đề Trả lời: 151")), "https://voz.vn/t/nhieu.2/")
+                self.assertEqual(self.read_first("pin", thin, hit("/t/an-so.3/post-85", extra="Bài viết #85")), "https://voz.vn/t/an-so.3/")
+
+    def test_titles_about_the_question_are_read_first(self):
+        chat = hit("/t/tam-su.1/post-9", extra="Bài viết #9", title="Tâm sự ở Nhật")
+        part = hit("/t/tws.2/post-9", extra="Bài viết #9", title="Hội tai nghe")
+        whole = hit("/t/dung.3/post-9", extra="Bài viết #9", title="TAI NGHE <em>chong on</em> giá rẻ")
+        self.assertEqual(self.read_first("tai nghe chống ồn", chat, part, whole), "https://voz.vn/t/dung.3/")
+        self.assertEqual(self.read_first("tai nghe chống ồn", chat, part), "https://voz.vn/t/tws.2/")
+        self.assertEqual(self.read_first("ăn uống", chat, part), "https://voz.vn/t/tam-su.1/")  # No title fits: VOZ's order stays.
+
+    def test_sale_listings_need_no_replies(self):
+        rows = [hit(f"/t/ban.{n}/", box="/f/may-tinh-xach-tay.72/", extra=f"Chủ đề Trả lời: {replies}") for n, replies in ((1, 0), (2, 9))]
+        self.assertEqual(self.read_first("pin", *rows, box="72"), "https://voz.vn/t/ban.1/")
 
     def test_trade_boxes_are_read_last(self):
         browser = FakeBrowser(search_page(hit("/t/ban.1/", box="/f/may-tinh-xach-tay.72/"), hit("/t/hoi.2/")))
