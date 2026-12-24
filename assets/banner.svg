@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-label="voz-knowledge-mcp: Hỏi VOZ ngay trong Claude">
+  <rect width="1280" height="320" rx="20" fill="#101a2b"/>
+  <rect x="80" y="76" width="8" height="168" rx="4" fill="#4cc2a6"/>
+  <g font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif">
+    <text x="124" y="136" font-size="68" font-weight="700" fill="#ffffff">voz-knowledge-mcp</text>
+    <text x="124" y="190" font-size="34" fill="#d5deec">Hỏi VOZ ngay trong Claude</text>
+    <text x="124" y="236" font-size="24" fill="#8fa3bf">tìm thread · đọc · trả lời kèm link bài viết</text>
+  </g>
+</svg>
