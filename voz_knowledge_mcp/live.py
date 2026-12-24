@@ -14,7 +14,7 @@ from bs4 import BeautifulSoup
 
 from .crawler import NEEDS_BROWSER, VozCrawler, VozCrawlerError
 from .knowledge import is_noise_url
-from .models import IndexedThread, JsonDict, ListingRow, ParsedPost, PostView, SampledThread, SearchSort, ThreadPage
+from .models import IndexedThread, JsonDict, ListingRow, ParsedPost, PostView, SampledThread, SearchSort, ThreadPage, TitleMatch, TitleMatches
 from .parser import BASE_URL, attribute, linked_place, node_text, parse_listing, plain, thread_id, thread_url
 from .title_index import TitleIndex
 
@@ -66,6 +66,11 @@ NOT_FOUND_STEPS = (
     "No VOZ thread title matches. First call search_voz again with fewer words, and other words for the same thing in variants. "
     "If that finds nothing either, search the text of the posts as follows. "
 )
+NOT_IN_BOX_STEPS = (
+    "Some VOZ thread titles match, but none of the threads checked is in this box, and box_not_checked more were not checked. "
+    "First call search_voz again with more exact words, or without box. "
+    "If that finds nothing either, search the text of the posts as follows. "
+)
 
 
 class Box(TypedDict):
@@ -80,6 +85,19 @@ class ChosenBox(Box, total=False):
 
 def _post_text(post: ParsedPost) -> str:
     return " ".join([post.body_text, *post.embeds]).strip()
+
+
+def vietnam_time(seconds: int) -> datetime:
+    return datetime.fromtimestamp(seconds, VIETNAM_TIME)  # noqa: TID251 - the one place that does it.
+
+
+def _title_match(thread: IndexedThread) -> TitleMatch:
+    match: TitleMatch = {"title": thread["title"], "url": thread["url"]}
+    if thread["last_post_at"] is not None:
+        match["last_post_at"] = vietnam_time(thread["last_post_at"]).date().isoformat()
+    if thread["box"]:
+        match["box"] = thread["box"]
+    return match
 
 
 def shared_limit(lengths: list[int], room: int) -> int:
@@ -149,7 +167,12 @@ class LiveVoz:
                 box_id = chosen["box_id"]
                 params.update({"c[nodes][0]": chosen["box_id"], "c[child_nodes]": 1})
         found, index_notes = self._search_titles([query, *(variants or [])], box_id, sort, newer_than_days)
-        result.update(found)
+        if found is None:
+            result["needs_search"] = True
+            first_steps = ""
+        else:
+            result.update(found)
+            first_steps = FOUND_STEPS if found["threads"] else NOT_IN_BOX_STEPS if found.get("box_not_checked") else NOT_FOUND_STEPS
         result["search_url"] = f"{BASE_URL}/search/search?{urlencode(params)}"
         result["fallback_web_query"] = f"site:voz.vn/t {query}"
         if box or newer_than_days or title_only or sort != "relevance":
@@ -160,49 +183,41 @@ class LiveVoz:
             )
         if notes or index_notes:
             result["note"] = " ".join(index_notes + notes)
-        if found.get("threads"):
-            result["next_step"] = FOUND_STEPS + SEARCH_STEPS
-        else:
-            result["next_step"] = (NOT_FOUND_STEPS if "threads" in found else "") + SEARCH_STEPS
+        result["next_step"] = first_steps + SEARCH_STEPS
         return result
 
-    def _search_titles(self, queries: list[str], box_id: str, sort: SearchSort, newer_than_days: int | None) -> tuple[JsonDict, list[str]]:
-        """Search the title index. The result is empty while there is no index yet."""
+    def _search_titles(self, queries: list[str], box_id: str, sort: SearchSort, newer_than_days: int | None) -> tuple[TitleMatches | None, list[str]]:
+        """Search the title index. The result is None while there is no index yet."""
         updating = False
         if self.keep_index_fresh:
             # In its own session: this one goes on reading VOZ for the search.
             updating = self.index.update_in_background(LiveVoz(self.crawler)._get, INDEX_WAIT_SECONDS)
-        if not self.index.ready:
+        updated_at = self.index.updated_at
+        if updated_at is None:
             how = "It is being built now, which takes about 3 minutes" if updating else "Build it with the update-index command"
-            return {"needs_search": True}, [f"The index of VOZ thread titles is not ready. {how}; until then, follow next_step."]
+            return None, [f"The index of VOZ thread titles is not ready. {how}; until then, follow next_step."]
         newer_than = int((self._now() - timedelta(days=newer_than_days)).timestamp()) if newer_than_days else 0
         # A box filter can only be applied after the search, because the sitemap does not name the box.
         total, threads = self.index.search(queries, sort=sort, newer_than=newer_than, limit=500 if box_id else MAX_FOUND)
         notes = []
+        unchecked = 0
         if box_id:
             threads, unchecked = self._in_box(threads, box_id)
             if unchecked:
                 notes.append(f"{unchecked} more matching threads were left out because their box was not checked. More exact words reach them.")
-        updated_at = datetime.fromtimestamp(self.index.updated_at, VIETNAM_TIME)
-        if self._now() - updated_at > timedelta(days=2):
-            notes.append(f"The index of thread titles was last updated on {updated_at.date()}, so newer threads are missing.")
-        result: JsonDict = {
+        if self._now() - vietnam_time(updated_at) > timedelta(days=2):
+            notes.append(f"The index of thread titles was last updated on {vietnam_time(updated_at).date()}, so newer threads are missing.")
+        result: TitleMatches = {
             "needs_search": not threads,
             "titles_matching": len(threads) if box_id else total,
-            "threads": [
-                {
-                    "title": thread["title"],
-                    "url": thread["url"],
-                    "last_post_at": datetime.fromtimestamp(thread["last_post_at"], VIETNAM_TIME).date().isoformat(),
-                    **({"box": thread["box"]} if thread["box"] else {}),
-                }
-                for thread in threads
-            ],
+            "threads": [_title_match(thread) for thread in threads],
         }
+        if unchecked:
+            result["box_not_checked"] = unchecked
         return result, notes
 
     def _in_box(self, threads: list[IndexedThread], box_id: str) -> tuple[list[IndexedThread], int]:
-        """Keep the threads of one box, asking VOZ about some of those whose box is unknown. Also count the ones not asked about."""
+        """Keep the threads of one box, asking VOZ about some of those whose box is unknown. Also count the ones whose box stays unknown."""
         started = time.monotonic()
         kept: list[IndexedThread] = []
         lookups = unchecked = 0
@@ -216,7 +231,11 @@ class LiveVoz:
                 lookups += 1
                 try:
                     self.index.learn_box(thread, self._get(thread["url"]))
-                except (VozCrawlerError, requests.RequestException):  # Deleted since the last update, or moved out of sight.
+                except (VozCrawlerError, requests.RequestException) as exc:
+                    if isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code == 404:
+                        continue  # Deleted since the last update.
+                if not thread["box_id"]:  # VOZ refused, or its page did not say.
+                    unchecked += 1
                     continue
             if thread["box_id"] == box_id:
                 kept.append(thread)
