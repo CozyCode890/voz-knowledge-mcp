@@ -1,14 +1,14 @@
 # VOZ Knowledge MCP
 
-Local MCP server for searching, archiving, and summarizing [VOZ](https://voz.vn/) forum threads. Ask a question without a thread URL: your AI client finds the threads, with Claude in Chrome or web search, and this server reads them. It stores thread content locally, cleans forum noise, preserves useful links, and builds full-thread packets for AI agents to synthesize practical knowledge notes.
+Local MCP server for searching, archiving, and summarizing [VOZ](https://voz.vn/) forum threads. Ask a question without a thread URL: this server finds the threads in a local index of every public thread title, and reads them. It stores thread content locally, cleans forum noise, preserves useful links, and builds full-thread packets for AI agents to synthesize practical knowledge notes.
 
 Target forum: [https://voz.vn/](https://voz.vn/)
 
-This is a fork of [hbui290/voz-knowledge-mcp](https://github.com/hbui290/voz-knowledge-mcp) that adds search guidance, active threads, chunked reading of long threads, and Windows support.
+This is a fork of [hbui290/voz-knowledge-mcp](https://github.com/hbui290/voz-knowledge-mcp) that adds thread search, active threads, chunked reading of long threads, and Windows support.
 
 ## Features
 
-- Prepare a VOZ search for the AI client, read the threads it finds, and return dated, linked posts to answer from.
+- Find threads by title among all public VOZ threads, without a browser, and return dated, linked posts to answer from.
 - List the threads being discussed most right now, by box or topic.
 - Crawl public VOZ threads and save posts/assets to SQLite.
 - Search archived posts quickly, or group search results by topic.
@@ -35,11 +35,12 @@ python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 ```
 
-List the most active threads, get the search link for some keywords, and read the threads you picked:
+Build the title index once, find threads, and read the ones you picked:
 
 ```bash
 python -m voz_knowledge_mcp.cli hot
-python -m voz_knowledge_mcp.cli search "laptop pin"
+python -m voz_knowledge_mcp.cli update-index
+python -m voz_knowledge_mcp.cli search "laptop chai pin" --variant "thay pin laptop"
 python -m voz_knowledge_mcp.cli ask "https://voz.vn/t/example.123/post-456"
 ```
 
@@ -121,8 +122,8 @@ Each skill is one `skills/<name>/SKILL.md`. Restart the server after editing one
 
 | Tool | Use when |
 | --- | --- |
-| `ask_voz(query, urls=None, box=None, max_threads=3)` | Answer a question from the threads in `urls`. Without `urls` it returns the same steps as `search_voz`. |
-| `search_voz(query, box=None, sort="relevance", newer_than_days=None, title_only=False)` | Get the VOZ search link and web query for some keywords, and how to run them. |
+| `ask_voz(query, urls=None, box=None, max_threads=3)` | Answer a question from the threads in `urls`. Without `urls` it returns the same result as `search_voz`. |
+| `search_voz(query, box=None, sort="relevance", newer_than_days=None, title_only=False, variants=None)` | Find threads whose title matches the keywords or any of the variants, and get the ways to search inside posts. |
 | `hot_threads(box=None, topic=None, limit=10)` | List the threads being discussed most right now. |
 | `read_voz_pages(url, start_page=1)` | Read a whole thread in chunks for in-depth research. |
 | `save_voz_report(title, markdown)` | Save a finished report under `reports/voz/`. |
@@ -149,7 +150,15 @@ python -m voz_knowledge_mcp.cli topic-digest "https://voz.vn/t/example.123/" "fa
 
 ## Search
 
-VOZ protects its search page with a Cloudflare check that refuses anything but a real browser, so this server does not search VOZ itself. `search_voz` returns a search link, a web query, and the steps for the AI client:
+VOZ protects its search page with a Cloudflare check that refuses anything but a real browser. It also publishes a sitemap of its public threads, about 830,000, for search engines, and its `robots.txt` allows building a search index. So `search_voz` searches a local index of thread titles made from that sitemap:
+
+- The server builds it in the background at the first search. That takes about 3 minutes and downloads about 31 MB. Until then, the AI client uses the other ways below. From the command line, build and update it with `update-index`.
+- Later searches update it in the background: new threads at most every 30 minutes, the sitemap when VOZ publishes a new one, about once a day.
+- Every word must match, in any order, and accents do not matter. `variants` adds other wordings, and a thread that matches any of them is found.
+- With `box`, VOZ is asked for the box of up to 12 matching threads whose box is not known yet.
+- The index is `voz_titles.sqlite`, next to the archive. You can delete it: the next search builds it again.
+
+The index knows titles, not posts. For something said deep inside a long thread, `search_voz` also returns a search link, a web query, and the steps for the AI client:
 
 1. Claude tries [Claude in Chrome](https://claude.com/chrome) first. If it is connected, Claude opens the search link in a new tab of your own Chrome, collects the links, and closes the tab. The Claude app's built-in browser does not work here: the Cloudflare check blocks it.
 2. Only if that fails, the client uses its own web search. Results found that way may miss the newest posts, and the answer says so.
@@ -157,7 +166,7 @@ VOZ protects its search page with a Cloudflare check that refuses anything but a
 Either way, the client passes the links to `ask_voz(urls=[...])`, which reads the threads directly.
 
 - `ask_voz` reads each thread's first page, the page each link points to (`/post-N` or `/page-N`), and the two newest pages.
-- VOZ search requires every keyword to match, so 2-4 keywords work best.
+- 2-4 keywords per wording work best.
 - `hot_threads` ranks by replies and views per hour of age, and favors threads with recent posts.
 - Threads that are read are archived, but every call fetches them again from VOZ.
 
@@ -241,7 +250,7 @@ VOZ_ARCHIVE_DB=my-archive/voz_archive.sqlite
 ## Limitations
 
 - This project does not bypass VOZ permissions, login requirements or Cloudflare checks.
-- It has no VOZ search of its own; it depends on the AI client's browser or web search.
+- It finds threads by title. Searching inside posts it has not archived depends on the AI client's browser or web search.
 - It does not store or use VOZ passwords or cookies.
 - It does not OCR or interpret screenshots in v1.
 - Search is keyword/heuristic based; semantic embedding search is not included in v1.

@@ -27,6 +27,22 @@ class CliTest(ArchiveTestCase):
         with patch("requests.Session.get", side_effect=AssertionError("no request expected")):
             self.assertIn("https://voz.vn/search/search?keywords=pin", self.run_cli("search", "pin"))
 
+    def test_search_uses_the_index_that_update_index_built(self):
+        site = {
+            "https://voz.vn/f/-/index.rss?order=post_date": "<rss></rss>",
+            "https://voz.vn/sitemap.xml": "<sitemap><loc>https://voz.vn/sitemap-1.xml</loc><lastmod>1</lastmod></sitemap>",
+            "https://voz.vn/sitemap-1.xml": "<urlset><url><loc>https://voz.vn/t/laptop-chai-pin.12/</loc></url></urlset>",
+        }
+        with (
+            patch("voz_knowledge_mcp.crawler.VozCrawler._fetch", side_effect=lambda _session, url: site[url]),
+            patch("voz_knowledge_mcp.live.time.sleep"),
+            redirect_stderr(io.StringIO()) as progress,
+        ):
+            self.assertEqual(json.loads(self.run_cli("update-index")), {"ok": True})
+        self.assertIn("file 1 of 1", progress.getvalue())
+        result = json.loads(self.run_cli("search", "phồng pin", "--variant", "chai pin"))
+        self.assertEqual(result["threads"][0]["url"], "https://voz.vn/t/laptop-chai-pin.12/")
+
     def test_ask_reads_every_link_given(self):
         with patch("voz_knowledge_mcp.crawler.VozCrawler._fetch", side_effect=lambda _session, url: voz_page(url)):
             result = json.loads(self.run_cli("ask", "https://voz.vn/t/a.1/", "https://voz.vn/t/b.2/", "--max-threads", "1"))

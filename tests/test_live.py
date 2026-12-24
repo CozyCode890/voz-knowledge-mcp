@@ -13,12 +13,10 @@ from voz_knowledge_mcp.live import (
     RESULT_CHARS,
     VIETNAM_TIME,
     heat,
-    parse_count,
-    parse_listing,
     shared_limit,
 )
 from voz_knowledge_mcp.models import ListingRow
-from voz_knowledge_mcp.parser import linked_place, thread_id, thread_url
+from voz_knowledge_mcp.parser import linked_place, parse_count, parse_listing, thread_id, thread_url
 
 HOME = """<html id="XF">
 <h3 class="node-title"><a href="/f/may-tinh-xach-tay.47/">Máy tính xách tay</a></h3>
@@ -140,7 +138,7 @@ class SearchTest(LiveTestCase):
 
     def test_filters_that_a_web_search_drops_are_pointed_out(self):
         live = self.live({"https://voz.vn/": HOME})
-        self.assertNotIn("note", live.search("pin"))
+        self.assertNotIn("After a web search", live.search("pin")["note"])
         filters: list[dict[str, Any]] = [{"box": "76"}, {"sort": "date"}, {"newer_than_days": 7}, {"title_only": True}]
         for option in filters:
             with self.subTest(option):

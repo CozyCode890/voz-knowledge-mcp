@@ -1,10 +1,11 @@
 import re
+import unicodedata
 from collections.abc import Iterable
 from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup, Tag
 
-from .models import ParsedPost, ThreadPage
+from .models import ListingRow, ParsedPost, ThreadPage
 
 TELEGRAM_RE = re.compile(r"\bt\(\.\)me/([A-Za-z0-9_]+)\b")
 BASE_URL = "https://voz.vn"
@@ -168,3 +169,55 @@ class VozParser:
                 seen.add(value)
                 result.append(value)
         return result
+
+
+def plain(value: str) -> str:
+    """Lowercase and strip Vietnamese accents, so 'dien thoai' matches 'Điện thoại'."""
+    decomposed = unicodedata.normalize("NFD", (value or "").lower().replace("đ", "d"))
+    return re.sub(r"\s+", " ", "".join(c for c in decomposed if not unicodedata.combining(c))).strip()
+
+
+def parse_count(value: str) -> int:
+    """Read VOZ counters: '31', '1.709' (thousands), '2K', '1,2M'."""
+    match = re.match(r"([\d.,]+)\s*([KMB]?)", (value or "").strip().upper())
+    if not match:
+        return 0
+    number, suffix = match.groups()
+    if suffix:
+        return int(float(number.replace(",", ".")) * {"K": 1_000, "M": 1_000_000, "B": 1_000_000_000}[suffix])
+    return int(re.sub(r"\D", "", number) or 0)
+
+
+def node_text(node: Tag | None) -> str:
+    return re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip() if node else ""
+
+
+def _time(node: Tag | None) -> str:
+    return attribute(node, "datetime")
+
+
+def parse_listing(html: str) -> list[ListingRow]:
+    """Parse the thread rows of a box or of the 'new posts' page."""
+    rows: list[ListingRow] = []
+    for item in BeautifulSoup(html, "html.parser").select(".structItem--thread"):
+        link = item.select_one(".structItem-title a[data-tp-primary]") or item.select_one(".structItem-title a[href*='/t/']")
+        if not link:
+            continue
+        try:
+            url = thread_url(attribute(link, "href"))
+        except ValueError:
+            continue
+        box = item.select_one(".structItem-parts a[href^='/f/'], .structItem-parts a[href^='/s/']")
+        counts = [parse_count(node_text(node)) for node in item.select(".structItem-cell--meta dd")]
+        rows.append(
+            {
+                "title": node_text(link),
+                "url": url,
+                "box": node_text(box),
+                "replies": counts[0] if counts else 0,
+                "views": counts[1] if len(counts) > 1 else 0,
+                "started_at": _time(item.select_one(".structItem-startDate time")),
+                "last_post_at": _time(item.select_one("time.structItem-latestDate")),
+            }
+        )
+    return rows
