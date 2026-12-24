@@ -14,7 +14,7 @@ from pydantic import Field, PositiveInt
 
 from .crawler import VozCrawler, VozCrawlerError
 from .live import LiveVoz
-from .models import CrawlFailure, CrawlResult, FoundPost, JsonDict, SearchSort
+from .models import CrawlFailure, CrawlResult, FoundPost, JsonDict, SearchResult, SearchSort
 from .oauth import OwnerAuth
 from .storage import ArchiveStore
 
@@ -74,7 +74,7 @@ def search_voz(
     newer_than_days: PositiveInt | None = None,
     title_only: bool = False,
     variants: list[str] | None = None,
-) -> JsonDict:
+) -> SearchResult:
     """Find VOZ threads by title, in a local index of every public thread. Pick from threads in the result, then call ask_voz.
 
     archived_posts in the result are matching posts from threads read before on this computer: search inside posts, but only those.

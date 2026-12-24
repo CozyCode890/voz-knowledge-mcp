@@ -5,7 +5,6 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterable
-from datetime import datetime
 from email.utils import parsedate_to_datetime
 from html import unescape
 from pathlib import Path
@@ -16,7 +15,7 @@ from bs4 import BeautifulSoup
 
 from .crawler import VozCrawlerError
 from .models import IndexedThread, SearchSort
-from .parser import BASE_URL, attribute, node_text, parse_listing, plain, thread_id
+from .parser import BASE_URL, attribute, node_text, parse_listing, parse_time, query_words, split_words, thread_id
 from .storage import connect
 
 SITEMAP_URL = f"{BASE_URL}/sitemap.xml"
@@ -47,18 +46,6 @@ class IndexRow(NamedTuple):
     box: str = ""
 
 
-def slug_words(text: str) -> list[str]:
-    """Split a title or a query into the words that VOZ would put in the thread's address."""
-    return re.findall(r"[a-z0-9]+", plain(text))
-
-
-def _seconds(value: str) -> int | None:
-    try:
-        return int(datetime.strptime(value, "%Y-%m-%dT%H:%M:%S%z").timestamp())
-    except ValueError:
-        return None
-
-
 def _slug(url: str) -> str:
     return url.rstrip("/").rsplit("/", 1)[-1].rpartition(".")[0]
 
@@ -66,7 +53,7 @@ def _slug(url: str) -> str:
 def parse_sitemap(xml: str) -> list[IndexRow]:
     if "</urlset>" not in xml:  # A download cut short would make the threads after the cut look deleted.
         raise VozCrawlerError("VOZ sent an incomplete sitemap file.")
-    rows = [IndexRow(int(number), slug, _seconds(changed)) for slug, number, changed in THREAD_ENTRY_RE.findall(xml)]
+    rows = [IndexRow(int(number), slug, parse_time(changed)) for slug, number, changed in THREAD_ENTRY_RE.findall(xml)]
     if f"<loc>{BASE_URL}/t/" in xml and not any(row.last_post_at for row in rows):
         raise VozCrawlerError("VOZ changed the format of its sitemap: no thread in it could be read with its date.")
     return rows
@@ -141,11 +128,9 @@ class TitleIndex:
         """None until the whole sitemap was read once: do not search before, or missing threads would pass for no result."""
         return self._meta("updated_at") or None
 
-    def search(self, queries: Iterable[str], sort: SearchSort = "relevance", newer_than: int = 0, limit: int = 20) -> tuple[int, list[IndexedThread]]:
+    def search(self, queries: list[str], sort: SearchSort = "relevance", newer_than: int = 0, limit: int = 20) -> tuple[int, list[IndexedThread]]:
         """Count the threads whose title holds every word of at least one query, and return the best of them."""
-        groups = [" AND ".join(f'"{word}"' for word in words) for query in queries if (words := slug_words(query))]
-        if not groups:
-            return 0, []
+        groups = [" AND ".join(f'"{word}"' for word in words) for words in query_words(queries)]
         match = " OR ".join(f"({group})" for group in dict.fromkeys(groups))
         # bm25 is negative, and lower is better.
         order = "t.last_post_at DESC" if sort == "date" else "bm25(titles) / (1.0 + MAX(:now - t.last_post_at, 0) / :freshness)"
@@ -168,7 +153,7 @@ class TitleIndex:
             for row in rows
         ]
 
-    def boxes_of(self, thread_ids: Iterable[str]) -> dict[str, tuple[str, str]]:
+    def boxes_of(self, thread_ids: list[str]) -> dict[str, tuple[str, str]]:
         """The id and name of the box of each thread in the index, "" while VOZ has not shown it."""
         with connect(self.db_path) as conn:
             rows = [conn.execute("SELECT id, box_id, box FROM threads WHERE id = ?", (int(number),)).fetchone() for number in thread_ids]
@@ -263,7 +248,7 @@ class TitleIndex:
                 html = fetch(f"{url}{f'page-{page}' if page > 1 else ''}?order=post_date&direction=desc")
                 name = node_text(BeautifulSoup(html, "html.parser").select_one("h1.p-title-value"))
                 rows = [
-                    IndexRow(int(thread_id(row["url"])), _slug(row["url"]), _seconds(row["last_post_at"]), row["title"], box_id, name)
+                    IndexRow(int(thread_id(row["url"])), _slug(row["url"]), parse_time(row["last_post_at"]), row["title"], box_id, name)
                     for row in parse_listing(html)
                 ]
                 self._save(rows)
@@ -291,7 +276,7 @@ class TitleIndex:
                 WHERE excluded.slug <> threads.slug OR excluded.last_post_at > threads.last_post_at
                     OR (excluded.title <> '' AND excluded.title <> threads.title) OR (excluded.box_id <> '' AND excluded.box_id <> threads.box_id)
                 """,
-                [(row.id, row.slug, " ".join(slug_words(row.slug)), row.last_post_at or 0, row.title, row.box_id, row.box) for row in rows],
+                [(row.id, row.slug, " ".join(split_words(row.slug)), row.last_post_at or 0, row.title, row.box_id, row.box) for row in rows],
             )
             conn.executemany("INSERT INTO boxes(id, url) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET url=excluded.url", list(boxes))
             if sitemap:

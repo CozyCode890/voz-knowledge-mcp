@@ -1,9 +1,12 @@
 import asyncio
+import re
 import unittest
+from pathlib import Path
 
 from voz_knowledge_mcp import server
 from voz_knowledge_mcp.crawler import NEEDS_BROWSER
-from voz_knowledge_mcp.live import SEARCH_STEPS
+from voz_knowledge_mcp.live import ARCHIVE_STEPS, FOUND_STEPS, NOT_FOUND_STEPS, NOT_IN_BOX_STEPS, SEARCH_STEPS
+from voz_knowledge_mcp.models import SearchResult
 
 
 class BrowserStepsTest(unittest.TestCase):
@@ -27,6 +30,24 @@ class BrowserStepsTest(unittest.TestCase):
         for name, text in self.texts.items():
             with self.subTest(name):
                 self.assertRegex(text, r"(?i)\b(?:not|never)\b[^.]*\bbuilt-in browser\b")
+
+    def test_web_search_comes_before_chrome_everywhere(self):
+        readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+        texts = {name: self.texts[name] for name in ("instructions", "search_voz", "SEARCH_STEPS")}
+        texts["README"] = readme.partition("\n## Search\n")[2].partition("\n## ")[0]
+        for name, text in texts.items():
+            with self.subTest(name):
+                self.assertLess(text.lower().index("web search"), text.index("Claude in Chrome"))
+
+    def test_search_texts_name_only_fields_and_tools_that_exist(self):
+        # A renamed field that a text still names sends the AI client looking for nothing.
+        tools = asyncio.run(server.mcp.list_tools())
+        known = {tool.name for tool in tools} | {name for tool in tools for name in tool.input_schema["properties"]} | set(SearchResult.__annotations__)
+        known |= {"tabs_context_mcp"}  # Of Claude in Chrome.
+        steps = {"steps": " ".join((ARCHIVE_STEPS, FOUND_STEPS, NOT_FOUND_STEPS, NOT_IN_BOX_STEPS))}
+        for name, text in {**self.texts, **steps}.items():
+            with self.subTest(name):
+                self.assertEqual(set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", text)) - known, set())
 
 
 if __name__ == "__main__":

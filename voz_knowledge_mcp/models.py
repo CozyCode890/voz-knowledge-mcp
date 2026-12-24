@@ -172,9 +172,18 @@ class UncheckedMatches(TypedDict, total=False):
 class TitleMatches(UncheckedMatches):
     """What the title index answers. Without an index there is none of this: that is not the same as no match."""
 
-    needs_search: bool
     titles_matching: int
     threads: list[TitleMatch]
+
+
+class Box(TypedDict):
+    box: str
+    box_id: str
+    box_url: str
+
+
+class ChosenBox(Box, total=False):
+    other_matching_boxes: list[Box]
 
 
 class ArchivedMatchExtras(TypedDict, total=False):
@@ -189,6 +198,27 @@ class ArchivedMatch(ArchivedMatchExtras):
     url: str  # Of the post.
     text: str
     posts_matching: int
+
+
+class SearchExtras(TypedDict, total=False):
+    box: str
+    box_id: str
+    box_url: str
+    other_matching_boxes: list[Box]
+    titles_matching: int
+    threads: list[TitleMatch]
+    box_not_checked: int
+    archived_threads_matching: int  # All of them, also those left out of archived_posts.
+    archived_posts: list[ArchivedMatch]
+    note: str
+
+
+class SearchResult(SearchExtras):
+    query: str
+    needs_search: bool
+    search_url: str
+    web_query: str
+    next_step: str
 
 
 class PostExtras(TypedDict, total=False):

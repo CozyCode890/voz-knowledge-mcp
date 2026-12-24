@@ -12,7 +12,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from tests.support import LiveTestCase, voz_page
 from voz_knowledge_mcp import server
 from voz_knowledge_mcp.crawler import VozCrawlerError
-from voz_knowledge_mcp.models import SearchSort
+from voz_knowledge_mcp.models import SearchResult, SearchSort
 
 THREAD = "https://voz.vn/t/a.1/"
 
@@ -93,7 +93,8 @@ class SkillTest(unittest.TestCase):
         tools = asyncio.run(server.mcp.list_tools())
         known = {tool.name for tool in tools} | {parameter for tool in tools for parameter in tool.input_schema["properties"]}
         # Fields of tool results.
-        known |= {"next_step", "archived_posts", "next_page", "pages_total", "report_path", "checked_at", "pages_read", "links_omitted"}
+        known |= set(SearchResult.__annotations__)
+        known |= {"next_page", "pages_total", "report_path", "checked_at", "pages_read", "links_omitted"}
         for name in self.NAMES:
             text = str(server.SKILLS.files[f"{name}/SKILL.md"])
             self.assertEqual(set(re.findall(r"`([a-z]+(?:_[a-z]+)+)\b", text)) - known, set(), name)
