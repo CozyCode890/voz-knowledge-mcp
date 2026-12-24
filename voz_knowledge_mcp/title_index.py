@@ -168,6 +168,12 @@ class TitleIndex:
             for row in rows
         ]
 
+    def boxes_of(self, thread_ids: Iterable[str]) -> dict[str, tuple[str, str]]:
+        """The id and name of the box of each thread in the index, "" while VOZ has not shown it."""
+        with connect(self.db_path) as conn:
+            rows = [conn.execute("SELECT id, box_id, box FROM threads WHERE id = ?", (int(number),)).fetchone() for number in thread_ids]
+        return {str(row["id"]): (row["box_id"], row["box"]) for row in rows if row}
+
     def learn_box(self, thread: IndexedThread, html: str) -> None:
         """Fill in the box of a found thread from its page."""
         soup = BeautifulSoup(html, "html.parser")

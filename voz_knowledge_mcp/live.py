@@ -4,6 +4,7 @@ import json
 import math
 import re
 import time
+import unicodedata
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import TypedDict
@@ -14,8 +15,21 @@ from bs4 import BeautifulSoup
 
 from .crawler import NEEDS_BROWSER, VozCrawler, VozCrawlerError
 from .knowledge import is_noise_url
-from .models import IndexedThread, JsonDict, ListingRow, ParsedPost, PostView, SampledThread, SearchSort, ThreadPage, TitleMatch, TitleMatches
-from .parser import BASE_URL, attribute, linked_place, node_text, parse_listing, plain, thread_id, thread_url
+from .models import (
+    ArchivedMatch,
+    FoundPost,
+    IndexedThread,
+    JsonDict,
+    ListingRow,
+    ParsedPost,
+    PostView,
+    SampledThread,
+    SearchSort,
+    ThreadPage,
+    TitleMatch,
+    TitleMatches,
+)
+from .parser import BASE_URL, THREAD_RE, attribute, linked_place, node_text, parse_listing, plain, split_words, thread_id, thread_url
 from .title_index import TitleIndex
 
 VIETNAM_TIME = timezone(timedelta(hours=7))
@@ -35,41 +49,51 @@ ANSWER_FORMAT = (
     "support; if they do not answer the question, say so."
 )
 MAX_FOUND = 20
+MAX_ARCHIVED = 10
+EXCERPT_CHARS = 300
 MAX_BOX_LOOKUPS = 12
 BOX_LOOKUP_SECONDS = 20
 INDEX_WAIT_SECONDS = 5  # Long enough to fetch the newest threads, too short for the sitemap.
 # VOZ refuses its full-text search page to anything but a real browser, so there the AI client searches and hands the links back.
 SEARCH_STEPS = (
     "Find the threads with your own tools. "
-    "1) Always try Claude in Chrome first: the extension in the user's own Chrome. Never open VOZ in the app's built-in browser "
+    "1) Web search, with your own web search tool. If it can limit the results to a domain, set voz.vn there and send the question itself in plain "
+    "words: that finds the most. Otherwise send web_query. Try a second wording before you give up on it. "
+    "2) Claude in Chrome, the extension in the user's own Chrome, uses VOZ's own search, which covers every post. Use it when step 1 gave "
+    "fewer than 3 threads that fit the question, or you have no web search tool. Go straight to it when the newest posts matter, because "
+    "web search misses them. Never open VOZ in the app's built-in browser "
     "(tools named Claude_Browser, skill built-in-browser), because VOZ's Cloudflare check blocks it. "
     "The Claude in Chrome tools (names start with mcp__claude-in-chrome__) are often deferred: listed "
     "by name only, or found only through your tool search. Not loaded does not mean missing, so load them, then call "
     "tabs_context_mcp to check that Chrome is connected. If it is, open search_url in a new tab, collect the result links, "
-    "and close that tab. If VOZ shows a verification check or a login there, do not try to pass it: use step 2. "
-    "2) Use web search only after step 1 failed: the tools do not exist even after a tool search, Chrome is not connected, "
-    "or VOZ blocked the page. Do not ask the user to connect Chrome. Search with fallback_web_query using your own web search "
-    "tool, and say in the answer that web search was used, why Chrome was not, and that the newest posts may be missing. "
+    "and close that tab. If VOZ shows a verification check or a login there, do not try to pass it. "
+    "If nothing is found there, retry with fewer or different keywords, because VOZ requires every one to match. "
+    "Do not ask the user to connect Chrome. If it was needed but could not be used, go on with what web search found, and say in the answer "
+    "why, and that posts may be missing, the newest ones above all. "
     "Then call ask_voz with urls set to the best links, exactly as found: a /post-N or /page-N ending makes it read that "
     "page too. It reads 3 threads, or up to 6 with max_threads. Skip buy/sell listings unless the question is about prices. "
-    "If nothing is found, retry with fewer or different keywords, because VOZ requires every one to match. "
-    "If you have neither tool, tell the user that VOZ could not be searched."
+    "If you have neither tool, tell the user that the text of VOZ's posts could not be searched."
+)
+ARCHIVE_STEPS = (
+    "archived_posts holds posts read before on this computer whose text matches, the best one of each thread. "
+    "Where one fits the question, give its url to ask_voz as well, exactly as it is: that reads the page again as it is now. "
+    "They come only from threads read before, so finding none there, or few, says nothing about VOZ. "
 )
 FOUND_STEPS = (
     "threads holds VOZ threads whose title matches. Pick the ones that fit the question and call ask_voz with urls set to their links. "
     "It reads 3 threads, or up to 6 with max_threads. Skip buy/sell listings unless the question is about prices. "
     "Most titles come without accents. This index knows titles only, not what the posts say, so if the picks are few or off topic, "
     "call search_voz again with other words in variants. Only when the answer must be deep inside long threads whose titles do not mention "
-    "it, search the text of the posts as follows. "
+    "it, search the text of all posts as follows. "
 )
 NOT_FOUND_STEPS = (
     "No VOZ thread title matches. First call search_voz again with fewer words, and other words for the same thing in variants. "
-    "If that finds nothing either, search the text of the posts as follows. "
+    "If that finds nothing either, search the text of all posts as follows. "
 )
 NOT_IN_BOX_STEPS = (
     "Some VOZ thread titles match, but none of the threads checked is in this box, and box_not_checked more were not checked. "
     "First call search_voz again with more exact words, or without box. "
-    "If that finds nothing either, search the text of the posts as follows. "
+    "If that finds nothing either, search the text of all posts as follows. "
 )
 
 
@@ -98,6 +122,19 @@ def _title_match(thread: IndexedThread) -> TitleMatch:
     if thread["box"]:
         match["box"] = thread["box"]
     return match
+
+
+def excerpt(text: str, words: set[str]) -> str:
+    """The part of a text that holds the most of these words, given without accents."""
+    if len(text) <= EXCERPT_CHARS:
+        return text
+    text = unicodedata.normalize("NFC", text)  # An accent stored apart from its letter would split a word.
+    places = [(match.start(), word) for match in re.finditer(r"[^\W_]+", text) if (word := plain(match.group())) in words]
+    reach = EXCERPT_CHARS - 50  # Some text before the first word shows what it is about.
+    start = max((at for at, _ in places), key=lambda at: len({word for place, word in places if at <= place < at + reach}), default=0)
+    start = min(max(start - 50, 0), len(text) - EXCERPT_CHARS)
+    end = start + EXCERPT_CHARS
+    return f"{'[…] ' if start else ''}{text[start:end]}{' […]' if end < len(text) else ''}"
 
 
 def shared_limit(lengths: list[int], room: int) -> int:
@@ -145,7 +182,7 @@ class LiveVoz:
         title_only: bool = False,
         variants: list[str] | None = None,
     ) -> JsonDict:
-        """Find threads by title in the local index, and prepare the ways to search inside posts, as next_step explains."""
+        """Find threads by title in the local index and by text in the archive, and prepare the other ways to search inside posts."""
         query = (query or "").strip()
         if not query:
             raise ValueError("query is empty")
@@ -166,18 +203,25 @@ class LiveVoz:
                 result.update(chosen)
                 box_id = chosen["box_id"]
                 params.update({"c[nodes][0]": chosen["box_id"], "c[child_nodes]": 1})
-        found, index_notes = self._search_titles([query, *(variants or [])], box_id, sort, newer_than_days)
+        queries = [query, *(variants or [])]
+        found, index_notes = self._search_titles(queries, box_id, sort, newer_than_days)
         if found is None:
             result["needs_search"] = True
             first_steps = ""
         else:
             result.update(found)
             first_steps = FOUND_STEPS if found["threads"] else NOT_IN_BOX_STEPS if found.get("box_not_checked") else NOT_FOUND_STEPS
+        if not title_only:
+            result["archived_posts"] = archived = self._search_archive(queries, box_id, sort, newer_than_days)
+            if archived:
+                first_steps = ARCHIVE_STEPS + first_steps
+            if box_id and any("box" not in match for match in archived):
+                notes.append("The archived posts without a box may be from another one.")
         result["search_url"] = f"{BASE_URL}/search/search?{urlencode(params)}"
-        result["fallback_web_query"] = f"site:voz.vn/t {query}"
+        result["web_query"] = f"site:voz.vn/t {query}"
         if box or newer_than_days or title_only or sort != "relevance":
             notes.append(
-                "Of the two ways to search inside posts, only search_url applies box, sort, newer_than_days and title_only. "
+                "Web search does not apply box, sort, newer_than_days or title_only; search_url does. "
                 "After a web search, apply them yourself: "
                 "use your tool's own filters if it has any, and check the box and the post dates."
             )
@@ -215,6 +259,36 @@ class LiveVoz:
         if unchecked:
             result["box_not_checked"] = unchecked
         return result, notes
+
+    def _search_archive(self, queries: list[str], box_id: str, sort: SearchSort, newer_than_days: int | None) -> list[ArchivedMatch]:
+        """Search the text of the posts read before. With a box, threads known to be in another one are left out."""
+        newer_than = (self._now() - timedelta(days=newer_than_days)).strftime("%Y-%m-%dT%H:%M:%S%z") if newer_than_days else ""
+        threads: dict[str, list[FoundPost]] = {}  # By id: a renamed thread is archived once under each address.
+        for post in self.crawler.store.find_posts(queries, sort, newer_than, in_text=True):
+            if THREAD_RE.match(post["thread_url"]):  # Early versions archived a thread under any link that led to it.
+                threads.setdefault(thread_id(post["thread_url"]), []).append(post)
+        boxes = self.index.boxes_of(threads)
+        words = {word for query in queries for word in split_words(query)}
+        matches: list[ArchivedMatch] = []
+        for number, posts in threads.items():
+            found_in, box = boxes.get(number, ("", ""))
+            if box_id and found_in and found_in != box_id:
+                continue
+            best = posts[0]
+            match: ArchivedMatch = {
+                "title": best["title"],
+                "url": f"{thread_url(best['thread_url'])}post-{best['post_id']}",
+                "text": excerpt(best["body_text"], words),
+                "posts_matching": len({post["post_id"] for post in posts}),
+            }
+            if best["timestamp"]:
+                match["posted_at"] = best["timestamp"]
+            if box:
+                match["box"] = box
+            matches.append(match)
+            if len(matches) == MAX_ARCHIVED:
+                break
+        return matches
 
     def _in_box(self, threads: list[IndexedThread], box_id: str) -> tuple[list[IndexedThread], int]:
         """Keep the threads of one box, asking VOZ about some of those whose box is unknown. Also count the ones whose box stays unknown."""
