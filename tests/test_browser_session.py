@@ -86,11 +86,11 @@ class BrowserTabTest(CrawlerTestCase):
         context: Any = SimpleNamespace(pages=pages, new_page=lambda: new or self.fail("opened another tab"))
         return BrowserSession(self.crawler, wait)._open(context, "https://voz.vn/t/a.1/", RuntimeError, endpoint)
 
-    def test_blocked_thread_tab_is_reused(self):
-        tab = FakePage("https://voz.vn/t/cu.9/", self.CHECK)
+    def test_another_servers_blocked_tab_is_left_alone(self):
+        other, own = FakePage("https://voz.vn/t/cu.9/", self.CHECK), FakePage("about:blank", self.CHECK)
         with self.assertRaises(VerificationNeeded):
-            self.open([tab], wait=0)
-        self.assertFalse(tab.closed)
+            self.open([other], new=own, wait=0)
+        self.assertEqual((other.visits, other.closed, own.closed), ([], False, True))
 
     def test_window_is_shown_only_when_the_user_is_needed(self):
         login = '<html id="XF" data-template="login"></html>'

@@ -223,6 +223,8 @@ class BrowserCdpManager:
                     self._start_hiding(profile, process)
                 return True
             time.sleep(0.3)
+        if process.poll() is None:  # Left running, a hidden browser would stay where nothing can show or close it.
+            process.terminate()
         return False
 
     def _start_hiding(self, profile: Path, process: "subprocess.Popen[bytes]") -> None:

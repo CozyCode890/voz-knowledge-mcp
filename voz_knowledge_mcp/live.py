@@ -282,9 +282,7 @@ class BrowserSession:
         return not worker.is_alive() and outcome.get("ok", False)
 
     def _open(self, context: "BrowserContext", url: str, error_type: type[Exception], endpoint: str = "") -> str:
-        page = next((p for p in context.pages if p.url.startswith(f"{BASE_URL}/") and self._state(p, error_type) in ("challenge", "login")), None)
-        page = page or context.new_page()
-        state = "challenge"
+        page = context.new_page()  # Never an open tab: another server may be waiting in it.
         shown = False
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=self.crawler.timeout_seconds * 1000)
@@ -326,11 +324,7 @@ class BrowserSession:
         finally:
             if shown:
                 self.crawler.cdp_manager.conceal(endpoint)
-            if state in ("ready", "error"):  # Otherwise leave the tab open so the user can finish the check later.
-                page.close()
-
-    def _state(self, page: "Page", error_type: type[Exception]) -> str:
-        return page_state(self._html(page, error_type))
+            page.close()
 
     def _html(self, page: "Page", error_type: type[Exception]) -> str:
         try:

@@ -60,6 +60,18 @@ class BrowserCdpManagerTest(ArchiveTestCase):
             self.assertTrue(self.manager._launch(self.spec))
         self.assertTrue(port_file.exists())
 
+    def test_a_browser_that_never_answers_is_not_left_running(self):
+        with (
+            patch.object(self.manager, "_active_url", return_value=None),
+            patch.object(self.manager, "_windows_exe", return_value=Path("chrome.exe")),
+            patch("voz_knowledge_mcp.browser_cdp.platform.system", return_value="Windows"),
+            patch("voz_knowledge_mcp.browser_cdp.time.monotonic", side_effect=[0, 1, 99]),
+            patch("voz_knowledge_mcp.browser_cdp.subprocess.Popen") as popen,
+        ):
+            popen.return_value.poll.return_value = None
+            self.assertFalse(self.manager._launch(self.spec))
+        popen.return_value.terminate.assert_called_once()
+
     def test_running_browser_is_reused_on_macos(self):
         with (
             patch.object(self.manager, "_active_url", return_value=OURS),
