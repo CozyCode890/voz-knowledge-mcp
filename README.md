@@ -194,7 +194,7 @@ The `rut-kinh-nghiem` skill walks an AI client through this for one thread, and 
 
 ## Remote Connector
 
-This runs the server over HTTP so that claude.ai can reach it as a custom connector. It works while your computer is on.
+This runs the server over HTTP so that claude.ai and the Gemini web app can reach it as a custom connector. It works while your computer is on.
 
 1. Choose a password of at least 12 characters. Only its scrypt hash is stored, in `~/.voz-mcp` (change with `VOZ_DATA_DIR`).
 
@@ -213,9 +213,9 @@ This runs the server over HTTP so that claude.ai can reach it as a custom connec
 
    On other systems, run `python -m voz_knowledge_mcp.remote --public-url https://voz.example.com` with your service manager.
 
-4. In Claude, open Settings, Connectors, Add custom connector, enter `https://voz.example.com/mcp`, and sign in with the password.
+4. In Claude, open Settings, Connectors, Add custom connector, enter `https://voz.example.com/mcp`, and sign in with the password. In Gemini, add a custom connected app with the same address and leave Client ID and Client secret empty.
 
-Anyone with the password can use every tool, including reading your archive and saving reports on this computer. Sign-ins are delivered only to Claude's own address, five wrong passwords lock the sender out for 15 minutes, and tokens are stored as hashes. Setting a new password, or deleting `oauth-state.json`, signs every client out. Errors are in `server.log`.
+Anyone with the password can use every tool, including reading your archive and saving reports on this computer. Sign-ins are delivered only to the addresses of Claude and of Gemini's custom apps, five wrong passwords lock the sender out for 15 minutes, and tokens are stored as hashes. Setting a new password, or deleting `oauth-state.json`, signs every client out. Errors are in `server.log`.
 
 Cloudflare checks and `login_voz` open their window on the computer that runs the server. From a phone, pass them there or let the search fall back to web search.
 

@@ -1,4 +1,4 @@
-"""Run the server over HTTP as a claude.ai connector, behind an HTTPS tunnel."""
+"""Run the server over HTTP as a connector for claude.ai and Gemini, behind an HTTPS tunnel."""
 
 import argparse
 import getpass
@@ -14,7 +14,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
 
-from .oauth import SCOPE, OwnerAuth
+from .oauth import EXTRA_SCOPES, SCOPE, OwnerAuth
 from .server import build_server
 
 DATA_DIR = Path(os.environ.get("VOZ_DATA_DIR", str(Path.home() / ".voz-mcp")))
@@ -26,7 +26,7 @@ def create_app(auth: OwnerAuth) -> Starlette:
         resource_server_url=AnyHttpUrl(auth.resource),
         required_scopes=[SCOPE],
         validate_token_resource=True,
-        client_registration_options=ClientRegistrationOptions(enabled=True, valid_scopes=[SCOPE], default_scopes=[SCOPE]),
+        client_registration_options=ClientRegistrationOptions(enabled=True, valid_scopes=[SCOPE, *EXTRA_SCOPES], default_scopes=[SCOPE]),
         revocation_options=RevocationOptions(enabled=True),
     )
     server = build_server(auth=settings, auth_server_provider=auth)

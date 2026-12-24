@@ -9,6 +9,7 @@ import tempfile
 import unicodedata
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -23,6 +24,11 @@ from voz_knowledge_mcp.remote import create_app, public_url
 
 URL = "https://voz.test"
 CALLBACK = "https://claude.ai/api/mcp/auth_callback"
+GEMINI = [
+    f"https://oauth-redirect{stage}.googleusercontent.com/{kind}/user_bound_custom-mcp-123456789-voz_test"
+    for stage in ("", "-sandbox", "-test")
+    for kind in "ra"
+]
 PASSWORD = "mật khẩu đủ dài"
 VERIFIER = "v" * 64
 CHALLENGE = base64.urlsafe_b64encode(hashlib.sha256(VERIFIER.encode()).digest()).rstrip(b"=").decode()
@@ -97,10 +103,39 @@ class RemoteTest(unittest.TestCase):
         for secret in (tokens["access_token"], tokens["refresh_token"], PASSWORD):
             self.assertNotIn(secret, files)
 
-    def test_only_claude_can_receive_a_sign_in(self):
-        for callbacks in (["https://evil.example/cb"], [CALLBACK, "https://evil.example/cb"], ["https://claude.ai.evil.example/api/mcp/auth_callback"]):
-            with self.subTest(callbacks):
+    def test_only_claude_and_gemini_can_receive_a_sign_in(self):
+        google = "https://oauth-redirect.googleusercontent.com"
+        for callbacks in (
+            ["https://evil.example/cb"],
+            [CALLBACK, "https://evil.example/cb"],
+            ["https://claude.ai.evil.example/api/mcp/auth_callback"],
+            [f"{google}/r/some-project"],  # Any Google developer can own this one.
+            [f"{google}/r/user_bound_custom-mcp-1/../../some-project"],
+            [f"{google}/r/user_bound_custom-mcp-1?next=x"],
+            [f"{google}.evil.example/r/user_bound_custom-mcp-1"],
+            [f"{google}:8443/r/user_bound_custom-mcp-1"],
+            ["https://oauth-redirectxgoogleusercontent.com/r/user_bound_custom-mcp-1"],
+        ):
+            with self.subTest(callbacks), self.assertLogs(oauth.logger, "WARNING"):
                 self.assertEqual(self.register(*callbacks).json()["error"], "invalid_redirect_uri")
+
+    def test_gemini_can_sign_in_and_use_the_server(self):
+        """Gemini registers six callbacks, uses a client secret, and asks for scopes that this server does not have."""
+        scope = "voz openid offline_access"
+        for registered in ({}, {"scope": scope}):
+            with self.subTest(registered):
+                client = self.web.post("/register", json={"redirect_uris": GEMINI, "client_name": "Gemini", **registered}).json()
+                address = self.login_address(client["client_id"], redirect_uri=GEMINI[0], scope=scope)
+                self.assertIn("Gemini muốn dùng", self.web.get(address).text)
+                reply = self.enter(address, PASSWORD)
+                self.assertTrue(reply.headers["location"].startswith(GEMINI[0] + "?"), reply.text)
+                code = parse_qs(urlsplit(reply.headers["location"]).query)["code"][0]
+                login = {"client_id": client["client_id"], "client_secret": client["client_secret"]}
+                fields = {"grant_type": "authorization_code", "code": code, "redirect_uri": GEMINI[0], "code_verifier": VERIFIER}
+                tokens = self.web.post("/token", data=login | fields).json()
+                self.assertEqual(self.ask(tokens["access_token"]).status_code, 200)
+                renewed = self.web.post("/token", data=login | {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"], "scope": scope}).json()
+                self.assertEqual(self.ask(renewed["access_token"], self.start()).status_code, 200)
 
     def test_registering_alone_writes_nothing(self):
         self.register()
@@ -125,7 +160,7 @@ class RemoteTest(unittest.TestCase):
         self.assertIn("/login?", self.login_address(client_id))
 
     def test_guesses_sent_at_once_are_all_counted(self):
-        self.auth.sign_ins["k"] = {"client": cast(Any, None), "params": cast(Any, None), "expires_at": float("inf")}
+        self.auth.sign_ins["k"] = {"client": cast(Any, None), "params": cast(Any, SimpleNamespace(redirect_uri=CALLBACK)), "expires_at": float("inf")}
         scope = {"type": "http", "method": "POST", "path": "/login", "query_string": b"request=k", "headers": [(b"cf-connecting-ip", b"203.0.113.5")]}
 
         async def guess_together() -> list[int]:

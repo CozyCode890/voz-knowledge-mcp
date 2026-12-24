@@ -1,11 +1,13 @@
-"""Sign-in for the remote connector: one owner, one password, tokens for Claude only."""
+"""Sign-in for the remote connector: one owner, one password, tokens for Claude and Gemini only."""
 
 import hashlib
 import hmac
 import html
 import ipaddress
 import json
+import logging
 import os
+import re
 import secrets
 import time
 import unicodedata
@@ -31,9 +33,15 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
+logger = logging.getLogger(__name__)
+
 SCOPE = "voz"
+# Gemini adds these to every sign-in. They are accepted so that it can connect, and give access to nothing.
+EXTRA_SCOPES = ["openid", "offline_access"]
 # Codes are only ever sent here, so nobody can register a client that delivers the owner's sign-in elsewhere.
-REDIRECT_URIS = frozenset({"https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"})
+CLAUDE_CALLBACKS = frozenset({"https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"})
+# Google passes on codes for any developer's project at /r/<project id>. A project id cannot hold "_", so only Gemini's own connectors match.
+GEMINI_CALLBACK = re.compile(r"https://oauth-redirect(-sandbox|-test)?\.googleusercontent\.com/[ra]/user_bound_custom-mcp-[A-Za-z0-9_-]+")
 MIN_PASSWORD_LENGTH = 12
 ACCESS_SECONDS = 24 * 3600
 REFRESH_SECONDS = 180 * 24 * 3600
@@ -67,6 +75,14 @@ class SignIn(TypedDict):
     client: OAuthClientInformationFull
     params: AuthorizationParams
     expires_at: float
+
+
+def _app(callback: object) -> str | None:
+    """The app that receives codes at this address, or None if it is not one we know."""
+    address = str(callback)
+    if address in CLAUDE_CALLBACKS:
+        return "Claude"
+    return "Gemini" if GEMINI_CALLBACK.fullmatch(address) else None
 
 
 def _digest(token: str) -> str:
@@ -166,10 +182,14 @@ class OwnerAuth(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken
         return OAuthClientInformationFull.model_validate(stored) if stored else None
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
-        if not client_info.redirect_uris or any(str(uri) not in REDIRECT_URIS for uri in client_info.redirect_uris):
-            raise RegistrationError("invalid_redirect_uri", "This server only accepts Claude's own callback address")
+        unknown = [str(uri) for uri in client_info.redirect_uris or [] if _app(uri) is None]
+        if unknown or not client_info.redirect_uris:
+            logger.warning("Refused to register a client with callback %.300r", unknown)
+            raise RegistrationError("invalid_redirect_uri", "This server only accepts the callback addresses of Claude and Gemini")
         if len(client_info.model_dump_json()) > MAX_REQUEST_CHARS:
             raise RegistrationError("invalid_client_metadata", "The registration is too large")
+        # A client may leave the extra scopes out here and still ask for them when signing in.
+        client_info.scope = " ".join([SCOPE, *EXTRA_SCOPES])
         # Registering is open to anyone, so a client reaches the disk only once the owner has signed in with it.
         _remember(self.new_clients, client_info.client_id, client_info)
 
@@ -231,9 +251,10 @@ class OwnerAuth(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken
         key = request.query_params.get("request", "")
         sign_in = self.sign_ins.get(key)
         if not sign_in or sign_in["expires_at"] < time.time():
-            return _page("Yêu cầu đăng nhập đã hết hạn. Quay lại Claude và bấm Connect lần nữa.", status=400)
+            return _page("Yêu cầu đăng nhập đã hết hạn. Quay lại ứng dụng và bấm kết nối lần nữa.", status=400)
+        app = _app(sign_in["params"].redirect_uri)
         if request.method != "POST":  # HEAD comes here too.
-            return _page(form=True)
+            return _page(app=app)
         body = b""
         async for chunk in request.stream():
             body += chunk
@@ -246,7 +267,7 @@ class OwnerAuth(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken
         # Counted before the slow check, so that parallel guesses cannot slip past the limit.
         self.failures.setdefault(caller, []).append(time.time())
         if not await anyio.to_thread.run_sync(self.check_password, password, limiter=self.password_checks):
-            return _page("Sai mật khẩu.", form=True, status=403)
+            return _page("Sai mật khẩu.", app=app, status=403)
         self.failures.pop(caller, None)
         if self.sign_ins.pop(key, None) is None:
             return _page("Yêu cầu đăng nhập này đã được dùng.", status=400)
@@ -289,9 +310,9 @@ _HEADERS = {
 }
 
 
-def _page(message: str = "", form: bool = False, status: int = 200) -> HTMLResponse:
+def _page(message: str = "", app: str | None = None, status: int = 200) -> HTMLResponse:
     fields = (
-        '<p>Claude muốn dùng kho VOZ trên máy của bạn. Chỉ nhập mật khẩu nếu chính bạn vừa bấm Connect.</p><form method="post">'
+        f'<p>{app} muốn dùng kho VOZ trên máy của bạn. Chỉ nhập mật khẩu nếu chính bạn vừa bấm kết nối trong {app}.</p><form method="post">'
         '<label for="password">Mật khẩu</label><input id="password" name="password" type="password" autocomplete="current-password" required autofocus>'
         "<button>Cho phép</button></form>"
     )
@@ -299,7 +320,7 @@ def _page(message: str = "", form: bool = False, status: int = 200) -> HTMLRespo
         '<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>VOZ Knowledge</title>'
         "<style>body{font:16px system-ui;max-width:22rem;margin:15vh auto;padding:0 1rem;color-scheme:light dark}"
         "input,button{font:inherit;width:100%;box-sizing:border-box;padding:.6rem;margin:.4rem 0}.message{font-weight:600}</style>"
-        f"<h1>VOZ Knowledge</h1>{f'<p class=message role=alert>{html.escape(message)}</p>' if message else ''}{fields if form else ''}</html>",
+        f"<h1>VOZ Knowledge</h1>{f'<p class=message role=alert>{html.escape(message)}</p>' if message else ''}{fields if app else ''}</html>",
         status_code=status,
         headers=_HEADERS,
     )
